@@ -2,6 +2,7 @@
 
 import json
 
+import typer
 from typer.testing import CliRunner
 
 from arca_forge.cli import app, run
@@ -191,3 +192,84 @@ def test_cli_help_exits_zero():
 
     assert result.exit_code == 0
     assert "capabilities" in result.stdout
+
+
+# ---------------------------------------------------------------------------
+# 返修 · 缺陷 A：失败也须恰一行 JSON（不得空 stdout / 不得 traceback 冒充输出）
+# ---------------------------------------------------------------------------
+
+
+def test_cli_inject_target_is_file_exit_4(tmp_path, capsys):
+    (tmp_path / SKILL).write_text("occupied\n", encoding="utf-8", newline="\n")
+
+    code = run(["skill", "inject", SKILL, "--target", str(tmp_path)])
+
+    assert code == 4
+    captured = capsys.readouterr()
+    receipt = _receipt(captured.out)  # _receipt 断言 stdout 恰一行
+    assert receipt["status"] != "ok"
+    assert receipt["status"] == "rejected"
+    assert receipt["error"]["code"] == "io_error"
+    assert receipt["error"]["details"]["kind"] == "not_a_directory"
+
+
+def test_cli_inject_oserror_produces_io_error_receipt(tmp_path, monkeypatch, capsys):
+    from arca_forge import skills as skills_mod
+
+    def boom(dest, entries):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(skills_mod, "_write_entries", boom)
+
+    code = run(["skill", "inject", SKILL, "--target", str(tmp_path)])
+
+    assert code == 4
+    captured = capsys.readouterr()
+    receipt = _receipt(captured.out)
+    assert receipt["command"] == "skill inject"
+    assert receipt["status"] == "rejected"
+    assert receipt["error"]["code"] == "io_error"
+    assert receipt["error"]["details"]["operation"] == "write_skill"
+    assert "Traceback" not in captured.out
+
+
+def test_run_app_catchall_emits_indeterminate_receipt(capsys):
+    """未捕获异常：stdout 仍须恰一行回执，traceback 全文进 stderr。"""
+
+    from arca_forge.typer_ext import run_app
+
+    boom_app = typer.Typer(add_completion=False, no_args_is_help=False)
+
+    @boom_app.command("boom")
+    def boom():
+        raise RuntimeError("kaboom")
+
+    @boom_app.command("noop")
+    def noop():
+        return None
+
+    code = run_app(boom_app, ["boom"], prog_name="af")
+
+    assert code == 4
+    captured = capsys.readouterr()
+    receipt = _receipt(captured.out)
+    assert receipt["status"] == "indeterminate"
+    assert receipt["error"]["code"] == "io_error"
+    assert "RuntimeError" in receipt["error"]["message"]
+    assert "kaboom" in receipt["error"]["message"]
+    assert receipt["tool"] == "study-arca-forge"
+    # traceback 只走 stderr
+    assert "Traceback" in captured.err
+    assert "Traceback" not in captured.out
+
+
+def test_cli_case_variant_skill_name_is_usage_error(tmp_path, capsys):
+    """大小写变体名 → 回执带 candidates 的 usage_error（退出码 3）。"""
+
+    code = run(["skill", "inject", SKILL.upper(), "--target", str(tmp_path)])
+
+    assert code == 3
+    captured = capsys.readouterr()
+    receipt = _receipt(captured.out)
+    assert receipt["error"]["code"] == "usage_error"
+    assert receipt["error"]["details"]["candidates"] == [SKILL]

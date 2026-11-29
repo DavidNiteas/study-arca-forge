@@ -5,8 +5,12 @@
 * 回执 schema = ``forge.cli-receipt/1``（家族统一；域内 ``result``/``error`` 结构归各库）
 * 状态词表沿用 Adapter 契约，不发明第三套：写路径 committed/rejected/indeterminate/partial，
   读路径 ok/unavailable/invalid
-* 错误码本批只登记全集骨架（分组），语义实现属后续批次
+* 错误码本批只登记全集骨架（分组），语义实现属后续批次。
+  **canonical 总数 = 32**：call 8 / semantic 9 / store 6 / transfer 5 / evidence 2 / migration 2；
+  ``io_error`` 属调用组第 8 项，但退出码映射归 4（经理裁定 2026-11-29，见 ``INTERNAL_ERROR_CODES``）
 * 退出码四档 + typer 映射层（由 ``arca_forge.typer_ext`` 集成）
+* **error 分支不保证 result 形状**（裁定 H，2026-11-29）：出现 ``error`` 时 ``result`` 仅供诊断，
+  消费方不得依赖其字段完整性；只有成功路径（committed/ok）的 result 形状由各命令契约负责
 """
 
 from __future__ import annotations
@@ -69,6 +73,7 @@ class ErrorCode(str, Enum):
     """
 
     # --- 调用组（协议/能力/参数层；退出码 3，io_error 除外 → 4）---
+    # canonical 总数 32；io_error 属 call 组第 8 项，但映射退出码 4（经理裁定 2026-11-29）
     usage_error = "usage_error"
     protocol_unsupported = "protocol_unsupported"
     capability_unsupported = "capability_unsupported"

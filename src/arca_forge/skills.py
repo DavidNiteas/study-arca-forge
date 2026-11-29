@@ -44,6 +44,36 @@ _SKIP_DIRS = frozenset({"__pycache__"})
 
 
 # ---------------------------------------------------------------------------
+# I/O 错误收敛
+# ---------------------------------------------------------------------------
+
+
+def _as_io_error(
+    exc: OSError,
+    *,
+    operation: str,
+    path: Any = None,
+    status: str = "rejected",
+) -> ForgeError:
+    """把 OSError 收敛为协议 ``io_error``（退出码 4），并保留操作/路径上下文。
+
+    ``status`` 按路径语义选：写侧 ``rejected``；读侧 ``invalid``/``unavailable``。
+    """
+
+    return ForgeError(
+        ErrorCode.io_error,
+        f"I/O 失败（{operation}）：{exc}",
+        {
+            "operation": operation,
+            "path": None if path is None else str(path),
+            "os_error": type(exc).__name__,
+        },
+        status=status,
+    )
+
+
+
+# ---------------------------------------------------------------------------
 # 结构化结果
 # ---------------------------------------------------------------------------
 
@@ -84,17 +114,51 @@ def skills_root() -> Traversable:
 
 
 def skill_source(skill_name: str) -> Traversable:
-    """包内 skill 源目录节点；不存在时抛 ``file_not_found``。"""
+    """包内 skill 源目录节点；名字按**精确大小写**匹配。
+
+    Windows 宿主 FS 大小写不敏感，若直接 ``joinpath(name).is_dir()`` 会让
+    ``HELLO-FORGE`` 静默命中 ``hello-forge``（跨平台语义不一致）。这里改为遍历
+    目录条目做 ``==`` 比较；仅有大小写变体命中时抛 ``usage_error`` 并给出 candidates。
+    """
 
     name = validate_skill_name(skill_name)
-    node = skills_root().joinpath(name)
-    if not node.is_dir():
-        raise ForgeError(
-            ErrorCode.file_not_found,
-            f"包内不存在 skill：{name}",
-            {"skill_name": name, "searched": f"{RESOURCES_DIR}/{SKILLS_DIR}/{name}"},
+    root = skills_root()
+    try:
+        children = (
+            sorted(root.iterdir(), key=lambda item: item.name) if root.is_dir() else []
         )
-    return node
+    except OSError as exc:  # pragma: no cover - 包内数据不可读
+        raise _as_io_error(
+            exc, operation="list_skill_sources", path=root, status="unavailable"
+        ) from exc
+
+    for child in children:
+        if child.name == name:
+            if not child.is_dir():
+                raise ForgeError(
+                    ErrorCode.file_not_found,
+                    f"包内 skill 条目不是目录：{name}",
+                    {"skill_name": name, "path": f"{RESOURCES_DIR}/{SKILLS_DIR}/{name}"},
+                )
+            return child
+
+    candidates = [
+        child.name
+        for child in children
+        if child.is_dir() and child.name.casefold() == name.casefold()
+    ]
+    if candidates:
+        raise ForgeError(
+            ErrorCode.usage_error,
+            f"skill 名大小写不匹配：{name!r}（候选：{', '.join(candidates)}）",
+            {"skill_name": name, "candidates": candidates},
+        )
+
+    raise ForgeError(
+        ErrorCode.file_not_found,
+        f"包内不存在 skill：{name}",
+        {"skill_name": name, "searched": f"{RESOURCES_DIR}/{SKILLS_DIR}/{name}"},
+    )
 
 
 def validate_skill_name(skill_name: Any) -> str:
@@ -119,8 +183,13 @@ def validate_skill_name(skill_name: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _iter_entries(node: Traversable) -> list[tuple[str, bytes]]:
-    """手写递归收集 ``(posix_relpath, bytes)``；3.11 不用 ``as_file(目录)``。"""
+def _iter_entries(
+    node: Traversable, *, status: str = "rejected"
+) -> list[tuple[str, bytes]]:
+    """手写递归收集 ``(posix_relpath, bytes)``；3.11 不用 ``as_file(目录)``。
+
+    遍历/读取期间的 OSError 一律收敛为 ``io_error``（``status`` 由调用方按读写侧指定）。
+    """
 
     out: list[tuple[str, bytes]] = []
 
@@ -134,27 +203,39 @@ def _iter_entries(node: Traversable) -> list[tuple[str, bytes]]:
             elif not (not prefix and child.name == SKILL_META_FILENAME):
                 out.append((rel, child.read_bytes()))
 
-    walk(node, "")
+    try:
+        walk(node, "")
+    except OSError as exc:
+        raise _as_io_error(exc, operation="read_tree", path=node, status=status) from exc
     return out
 
 
-def collect_source_entries(skill_name: str) -> list[tuple[str, bytes]]:
+def collect_source_entries(
+    skill_name: str, *, status: str = "rejected"
+) -> list[tuple[str, bytes]]:
     """收集包内 skill 源文件（已排除 metadata 与 ``__pycache__``）。"""
 
-    return _iter_entries(skill_source(skill_name))
+    return _iter_entries(skill_source(skill_name), status=status)
 
 
-def collect_target_entries(target_dir: Path, skill_name: str) -> list[tuple[str, bytes]]:
+def collect_target_entries(
+    target_dir: Path, skill_name: str, *, status: str = "invalid"
+) -> list[tuple[str, bytes]]:
     """收集注入目标内的文件（排除顶层 metadata）。"""
 
     root = Path(target_dir) / validate_skill_name(skill_name)
-    if not root.is_dir():
+    try:
+        is_dir = root.is_dir()
+    except OSError as exc:
+        raise _as_io_error(exc, operation="stat_target", path=root, status=status) from exc
+    if not is_dir:
         raise ForgeError(
             ErrorCode.file_not_found,
             f"目标目录不存在：{root}",
             {"target": str(root)},
+            status=status,
         )
-    return _iter_entries(root)
+    return _iter_entries(root, status=status)
 
 
 def content_sha256_of(entries: Iterable[tuple[str, bytes]]) -> str:
@@ -208,10 +289,13 @@ def list_skills() -> list[dict[str, Any]]:
 
 
 def _remove_path(path: Path) -> None:
-    if path.is_dir() and not path.is_symlink():
-        shutil.rmtree(path)
-    else:
-        path.unlink()
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+    except OSError as exc:
+        raise _as_io_error(exc, operation="remove_existing", path=path) from exc
 
 
 def _write_entries(dest: Path, entries: Sequence[tuple[str, bytes]]) -> int:
@@ -219,8 +303,11 @@ def _write_entries(dest: Path, entries: Sequence[tuple[str, bytes]]) -> int:
 
     for relpath, data in entries:
         target = dest.joinpath(*relpath.split("/"))
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_bytes(data)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        except OSError as exc:
+            raise _as_io_error(exc, operation="write_file", path=target) from exc
     return len(entries)
 
 
@@ -228,7 +315,21 @@ def _write_metadata(path: Path, payload: dict[str, Any]) -> None:
     """写 metadata：UTF-8 + 显式 ``newline="\\n"``（Windows 默认 CRLF 会漂移）。"""
 
     text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    path.write_text(text, encoding="utf-8", newline="\n")
+    try:
+        path.write_text(text, encoding="utf-8", newline="\n")
+    except OSError as exc:
+        raise _as_io_error(exc, operation="write_metadata", path=path) from exc
+
+
+def _existing_names(parent: Path) -> set[str]:
+    """父目录内的**精确**条目名集合（跨平台统一按大小写敏感语义比较）。"""
+
+    try:
+        if not parent.is_dir():
+            return set()
+        return {child.name for child in parent.iterdir()}
+    except OSError as exc:
+        raise _as_io_error(exc, operation="list_target", path=parent) from exc
 
 
 def inject(
@@ -240,35 +341,59 @@ def inject(
 
     目标已存在且未 ``force`` → ``rejected``/``target_not_empty``；
     ``force`` 覆盖（先删除旧目录，避免残留文件污染哈希）。
+
+    既存判定按**精确大小写**做（Windows FS 大小写不敏感，``Path.exists()`` 会把
+    ``Hello-Forge`` 误判为 ``hello-forge`` 已存在）；既存路径不是目录 → ``io_error``。
+    任何写盘/读盘的 OSError 都收敛为 ``io_error``（``status="rejected"``），不抛裸 OSError。
     """
 
     name = validate_skill_name(skill_name)
     entries = collect_source_entries(name)
     digest = content_sha256_of(entries)
-    dest = Path(target_dir).expanduser() / name
-    existed = dest.exists()
 
-    if existed and not force:
-        return SkillResult(
-            status="rejected",
-            result={
-                "skill_name": name,
-                "target": str(dest),
-                "content_sha256": digest,
-                "files": len(entries),
-            },
-            error=error_payload(
-                ErrorCode.target_not_empty,
-                f"目标已存在：{dest}（升级/覆盖请显式使用 --force）",
-                {"target": str(dest)},
-            ),
-        )
+    parent = Path(target_dir).expanduser()
+    dest = parent / name
+    existed = name in _existing_names(parent)
 
     if existed:
+        try:
+            dest_is_dir = dest.is_dir()
+        except OSError as exc:
+            raise _as_io_error(exc, operation="stat_target", path=dest) from exc
+        if not dest_is_dir:
+            raise ForgeError(
+                ErrorCode.io_error,
+                f"目标路径已存在且不是目录：{dest}",
+                {"target": str(dest), "kind": "not_a_directory"},
+                status="rejected",
+            )
+        if not force:
+            return SkillResult(
+                status="rejected",
+                result={
+                    "skill_name": name,
+                    "target": str(dest),
+                    "content_sha256": digest,
+                    "files": len(entries),
+                },
+                error=error_payload(
+                    ErrorCode.target_not_empty,
+                    f"目标已存在：{dest}（升级/覆盖请显式使用 --force）",
+                    {"target": str(dest)},
+                ),
+            )
         _remove_path(dest)
 
-    dest.mkdir(parents=True, exist_ok=True)
-    file_count = _write_entries(dest, entries)
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise _as_io_error(exc, operation="create_target", path=dest) from exc
+
+    try:
+        file_count = _write_entries(dest, entries)
+    except OSError as exc:
+        raise _as_io_error(exc, operation="write_skill", path=dest) from exc
+
     metadata = {
         "schema": SKILL_META_SCHEMA,
         "tool": TOOL_ID,
@@ -302,7 +427,7 @@ def inject(
 def _diff_entries(
     reference: Sequence[tuple[str, bytes]],
     actual: Sequence[tuple[str, bytes]],
-) -> dict[str, list[str]]:
+) -> dict[str, Any]:
     """以包内源为参照，给出目标侧差异（缺失/多出/哈希不符）。"""
 
     ref = dict(reference)
@@ -316,17 +441,41 @@ def _diff_entries(
     }
 
 
+def _result_from_error(exc: ForgeError, skill_name: str, target: Path) -> SkillResult:
+    """把原语抛出的 ForgeError 转成读侧结构化结果（保留其 status/error）。"""
+
+    result: dict[str, Any] = {"skill_name": skill_name, "target": str(target)}
+    result.update(exc.result)
+    return SkillResult(
+        status=exc.status,
+        result=result,
+        error=exc.to_dict(),
+        warnings=list(exc.warnings),
+    )
+
+
 def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
     """重算目标目录 content_sha256 并与 metadata 记录比对。
 
-    读路径状态：``ok`` / ``invalid``（含差异详情）/ ``unavailable``。
+    读路径状态：``ok`` / ``invalid``（含差异详情）/ ``unavailable``（读故障）。
+    同时交叉校验 metadata 自洽性（``skill_name`` 一致、``files`` 与实际源文件数一致）。
     """
 
     name = validate_skill_name(skill_name)
     dest = Path(target_dir).expanduser() / name
     meta_path = dest / SKILL_META_FILENAME
 
-    if not dest.is_dir():
+    try:
+        dest_is_dir = dest.is_dir()
+        meta_is_file = meta_path.is_file()
+    except OSError as exc:
+        return _result_from_error(
+            _as_io_error(exc, operation="stat_target", path=dest, status="unavailable"),
+            name,
+            dest,
+        )
+
+    if not dest_is_dir:
         return SkillResult(
             status="invalid",
             result={"skill_name": name, "target": str(dest)},
@@ -336,7 +485,7 @@ def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
                 {"target": str(dest)},
             ),
         )
-    if not meta_path.is_file():
+    if not meta_is_file:
         return SkillResult(
             status="invalid",
             result={"skill_name": name, "target": str(dest)},
@@ -348,8 +497,17 @@ def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
         )
 
     try:
-        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        # utf-8-sig：容忍被外部工具加 BOM 的 metadata（Windows 编辑器常见）
+        metadata = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+    except OSError as exc:
+        return _result_from_error(
+            _as_io_error(
+                exc, operation="read_metadata", path=meta_path, status="unavailable"
+            ),
+            name,
+            dest,
+        )
+    except ValueError as exc:
         return SkillResult(
             status="invalid",
             result={"skill_name": name, "target": str(dest)},
@@ -371,11 +529,60 @@ def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
             ),
         )
 
+    # 交叉校验 1：metadata 记录的 skill_name 必须精确等于查询名
+    recorded_name = metadata.get("skill_name")
+    if recorded_name != name:
+        return SkillResult(
+            status="invalid",
+            result={
+                "skill_name": name,
+                "target": str(dest),
+                "recorded_skill_name": recorded_name,
+            },
+            error=error_payload(
+                ErrorCode.id_conflict,
+                f"注入元数据 skill_name 不匹配：记录 {recorded_name!r} / 查询 {name!r}",
+                {
+                    "field": "skill_name",
+                    "expected": name,
+                    "recorded": recorded_name,
+                },
+            ),
+        )
+
     recorded = metadata.get("content_sha256")
-    actual_entries = collect_target_entries(target_dir, name)
+    recorded_files = metadata.get("files")
+
+    source_entries: list[tuple[str, bytes]] | None = None
+    source_digest: str | None = None
+    source_error: dict[str, Any] | None = None
+    try:
+        source_entries = collect_source_entries(name, status="unavailable")
+        source_digest = content_sha256_of(source_entries)
+    except ForgeError as exc:
+        source_error = exc.to_dict()
+
+    try:
+        actual_entries = collect_target_entries(target_dir, name, status="unavailable")
+    except ForgeError as exc:
+        return _result_from_error(exc, name, dest)
+
     actual = content_sha256_of(actual_entries)
 
-    if actual == recorded:
+    # 交叉校验 2：metadata.files 必须等于实际源文件数（源不可读时退回记录值）
+    expected_files = len(source_entries) if source_entries is not None else recorded_files
+    metadata_mismatch: dict[str, Any] = {}
+    if (
+        recorded_files is not None
+        and expected_files is not None
+        and recorded_files != expected_files
+    ):
+        metadata_mismatch["files"] = {
+            "recorded": recorded_files,
+            "expected": expected_files,
+        }
+
+    if actual == recorded and not metadata_mismatch:
         return SkillResult(
             status="ok",
             result={
@@ -384,20 +591,34 @@ def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
                 "content_sha256": actual,
                 "recorded_sha256": recorded,
                 "files": len(actual_entries),
+                "source_sha256": source_digest,
                 "injected_at": metadata.get("injected_at"),
                 "verified_at": iso_now(),
             },
         )
 
     # 不一致：以包内源为参照给出差异详情（同时暴露源侧漂移）
-    diff: dict[str, Any] = {"missing": [], "extra": [], "hash_mismatch": []}
-    source_digest: str | None = None
-    try:
-        source_entries = collect_source_entries(name)
-        source_digest = content_sha256_of(source_entries)
+    diff: dict[str, Any]
+    if source_entries is not None:
         diff = _diff_entries(source_entries, actual_entries)
-    except ForgeError as exc:
-        diff["source_error"] = exc.to_dict()
+    else:
+        diff = {
+            "missing": [],
+            "extra": [],
+            "hash_mismatch": [],
+            "source_error": source_error,
+        }
+    if metadata_mismatch:
+        diff["metadata_mismatch"] = metadata_mismatch
+
+    if actual != recorded:
+        message = f"content_sha256 不一致：记录 {recorded} / 实际 {actual}"
+    else:
+        message = (
+            "注入元数据自相矛盾：files 记录 "
+            f"{metadata_mismatch['files']['recorded']} / 实际 "
+            f"{metadata_mismatch['files']['expected']}"
+        )
 
     return SkillResult(
         status="invalid",
@@ -413,7 +634,7 @@ def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
         },
         error=error_payload(
             ErrorCode.object_corrupt,
-            f"content_sha256 不一致：记录 {recorded} / 实际 {actual}",
+            message,
             {"target": str(dest), "diff": diff},
         ),
     )

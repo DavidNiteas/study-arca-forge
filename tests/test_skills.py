@@ -258,3 +258,152 @@ def test_skill_name_validation_rejects_bad(bad):
 
 def test_skill_name_validation_strips():
     assert validate_skill_name("  hello-forge  ") == "hello-forge"
+
+
+# ---------------------------------------------------------------------------
+# 返修 · 缺陷 B：skill 名必须精确大小写匹配
+# ---------------------------------------------------------------------------
+
+
+def test_skill_source_case_mismatch_reports_candidates():
+    with pytest.raises(ForgeError) as info:
+        skill_source(SKILL.upper())
+
+    assert info.value.code == "usage_error"
+    assert info.value.details["candidates"] == [SKILL]
+    assert SKILL.upper() in info.value.message
+
+
+def test_inject_case_variant_name_not_reported_as_existing(tmp_path):
+    """大小写变体名不得被既有目标目录**误判**为 target_not_empty。"""
+
+    assert inject(SKILL, tmp_path).status == "committed"
+
+    with pytest.raises(ForgeError) as info:
+        inject(SKILL.upper(), tmp_path)
+
+    # 失败原因是名字大小写（源侧精确匹配），而不是既存判定
+    assert info.value.code == "usage_error"
+    assert info.value.code != "target_not_empty"
+    assert info.value.details["candidates"] == [SKILL]
+
+
+def test_inject_exact_name_ignores_case_variant_target_dir(tmp_path):
+    """目标里存在大小写变体目录时，精确名注入仍按「不存在」处理（不撞 target_not_empty）。"""
+
+    (tmp_path / SKILL.upper()).mkdir()
+
+    result = inject(SKILL, tmp_path)
+
+    assert result.status == "committed"
+    assert result.result["overwritten"] is False
+    assert verify(SKILL, tmp_path).status == "ok"
+
+
+# ---------------------------------------------------------------------------
+# 返修 · 缺陷 A：I/O 故障必须收敛为协议 io_error（不抛裸 OSError）
+# ---------------------------------------------------------------------------
+
+
+def test_inject_target_is_existing_file_raises_io_error(tmp_path):
+    (tmp_path / SKILL).write_text("occupied\n", encoding="utf-8", newline="\n")
+
+    with pytest.raises(ForgeError) as info:
+        inject(SKILL, tmp_path)
+
+    assert info.value.code == "io_error"
+    assert info.value.status == "rejected"
+    assert info.value.details["kind"] == "not_a_directory"
+
+
+def test_inject_write_oserror_becomes_io_error(tmp_path, monkeypatch):
+    from arca_forge import skills as skills_mod
+
+    def boom(dest, entries):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(skills_mod, "_write_entries", boom)
+
+    with pytest.raises(ForgeError) as info:
+        inject(SKILL, tmp_path)
+
+    assert info.value.code == "io_error"
+    assert info.value.status == "rejected"
+    assert info.value.details["operation"] == "write_skill"
+    assert info.value.details["os_error"] == "OSError"
+
+
+def test_verify_read_oserror_becomes_io_error_result(tmp_path, monkeypatch):
+    import pathlib
+
+    inject(SKILL, tmp_path)
+
+    def boom(self):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(pathlib.Path, "read_bytes", boom)
+
+    result = verify(SKILL, tmp_path)
+
+    assert result.status in {"invalid", "unavailable"}
+    assert result.error is not None
+    assert result.error["code"] == "io_error"
+
+
+# ---------------------------------------------------------------------------
+# 返修 · P3-D：metadata 交叉校验（skill_name / files）
+# ---------------------------------------------------------------------------
+
+
+def _rewrite_metadata(tmp_path, **overrides):
+    meta_path = tmp_path / SKILL / SKILL_META_FILENAME
+    metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    metadata.update(overrides)
+    meta_path.write_text(json.dumps(metadata), encoding="utf-8", newline="\n")
+    return meta_path
+
+
+def test_verify_metadata_skill_name_mismatch(tmp_path):
+    inject(SKILL, tmp_path)
+    _rewrite_metadata(tmp_path, skill_name="other-skill")
+
+    result = verify(SKILL, tmp_path)
+
+    assert result.status == "invalid"
+    assert result.error["code"] == "id_conflict"
+    assert result.error["details"]["field"] == "skill_name"
+    assert result.error["details"]["recorded"] == "other-skill"
+    assert result.result["recorded_skill_name"] == "other-skill"
+
+
+def test_verify_metadata_files_count_mismatch(tmp_path):
+    inject(SKILL, tmp_path)
+    expected = len(collect_source_entries(SKILL))
+    _rewrite_metadata(tmp_path, files=expected + 5)
+
+    result = verify(SKILL, tmp_path)
+
+    assert result.status == "invalid"
+    assert result.result["diff"]["metadata_mismatch"]["files"] == {
+        "recorded": expected + 5,
+        "expected": expected,
+    }
+    assert result.result["diff"]["missing"] == []
+    assert result.result["diff"]["extra"] == []
+    assert result.result["diff"]["hash_mismatch"] == []
+
+
+# ---------------------------------------------------------------------------
+# 返修 · P3-F：metadata 带 BOM 仍可解析
+# ---------------------------------------------------------------------------
+
+
+def test_verify_metadata_with_bom_parses(tmp_path):
+    inject(SKILL, tmp_path)
+    meta_path = tmp_path / SKILL / SKILL_META_FILENAME
+    meta_path.write_bytes(b"\xef\xbb\xbf" + meta_path.read_bytes())
+
+    result = verify(SKILL, tmp_path)
+
+    assert result.status == "ok"
+    assert result.error is None

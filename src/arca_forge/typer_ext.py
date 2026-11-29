@@ -2,6 +2,7 @@
 
 铁律：
 * 每个命令只向 **stdout** 写一行 JSON 回执；诊断/进度一律 **stderr**
+* 失败也必须有回执：命令抛错、用法错误、乃至未捕获异常都必须产出恰好一行 JSON
 * typer/click 对用法错误的默认退出码是 2 —— 本层必须映射为协议退出码 3
 * 命令函数返回 ``(status, result)``（可带第三位 warnings）或带
   ``status``/``result``/``error`` 的结构化结果对象，或抛 :class:`ForgeError`；
@@ -11,9 +12,9 @@
 from __future__ import annotations
 
 import functools
-import json
 import sys
 import time
+import traceback
 from typing import Any, Callable, Sequence
 
 import typer
@@ -35,10 +36,7 @@ from .protocol import (
     iso_now,
 )
 
-#: click 默认用法错误退出码
-CLICK_USAGE_EXIT = 2
-
-#: 协议用法错误退出码
+#: 协议用法错误退出码（click/typer 默认是 2，本层刻意改写为 3）
 EXIT_USAGE_ERROR = 3
 
 
@@ -47,10 +45,13 @@ EXIT_USAGE_ERROR = 3
 # ---------------------------------------------------------------------------
 
 
-def _write_stdout(payload: dict[str, Any]) -> None:
-    """单行 JSON 到 stdout（UTF-8 字节；控制台 GBK 也不影响消费方解析）。"""
+def _write_stdout(line: str) -> None:
+    """把**已序列化**的一行 JSON 写到 stdout（UTF-8 字节）。
 
-    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    序列化只有一处来源（``Receipt.to_json()``）；本函数只负责编码与落流，
+    因此绝不会出现两份 `json.dumps` 口径漂移。
+    """
+
     buffer = getattr(sys.stdout, "buffer", None)
     if buffer is not None:
         try:
@@ -63,14 +64,15 @@ def _write_stdout(payload: dict[str, Any]) -> None:
     try:
         sys.stdout.write(line)
     except UnicodeEncodeError:  # pragma: no cover - 无 buffer 的窄编码流
-        sys.stdout.write(json.dumps(payload, ensure_ascii=True, separators=(",", ":")) + "\n")
+        # JSON 里非 ASCII 只出现在字符串内，backslashreplace 产出 \uXXXX 仍合法
+        sys.stdout.write(line.encode("ascii", "backslashreplace").decode("ascii"))
     sys.stdout.flush()
 
 
 def emit_receipt(receipt: Receipt) -> None:
     """把回执写为 stdout 的单行 JSON。"""
 
-    _write_stdout(receipt.to_dict())
+    _write_stdout(receipt.to_json() + "\n")
 
 
 def emit_diagnostic(message: str) -> None:
@@ -217,6 +219,9 @@ def run_app(
 
     以 ``standalone_mode=False`` 调用 click，从而捕获 click/typer 的用法错误，
     把默认的 2 重新映射为协议退出码 3（并补一条 usage_error 回执）。
+
+    兜底契约：**任何**未捕获异常也必须产出一行回执（else 空 stdout 会骗过消费者）。
+    该分支固定 status=``indeterminate`` + ``io_error`` + 退出码 4，traceback 全文进 stderr。
     """
 
     args = list(argv) if argv is not None else None
@@ -246,6 +251,29 @@ def run_app(
         return int(getattr(exc, "exit_code", 0) or 0)
     except typer.Abort:  # pragma: no cover - 中断
         emit_diagnostic("Aborted!")
-        return 1
+        emit_receipt(
+            Receipt(
+                command=command,
+                status="indeterminate",
+                error=error_payload(ErrorCode.io_error, "Aborted", {"aborted": True}),
+                timing=Timing(started_at=iso_now(), duration_ms=0),
+            )
+        )
+        return 4
+    except Exception as exc:  # 兜底：未捕获异常也必须给出一行回执
+        emit_diagnostic(traceback.format_exc())
+        emit_receipt(
+            Receipt(
+                command=command,
+                status="indeterminate",
+                error=error_payload(
+                    ErrorCode.io_error,
+                    f"未捕获异常：{type(exc).__name__}: {exc}",
+                    {"exception": type(exc).__name__},
+                ),
+                timing=Timing(started_at=iso_now(), duration_ms=0),
+            )
+        )
+        return 4
 
     return int(rv) if isinstance(rv, int) else 0
