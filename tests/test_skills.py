@@ -274,30 +274,57 @@ def test_skill_source_case_mismatch_reports_candidates():
     assert SKILL.upper() in info.value.message
 
 
-def test_inject_case_variant_name_not_reported_as_existing(tmp_path):
-    """大小写变体名不得被既有目标目录**误判**为 target_not_empty。"""
+def test_inject_case_variant_name_rejected_by_source_lookup(tmp_path):
+    """大小写变体**名字**在源侧即被拒绝（usage_error + candidates），不会走到目标既存判定。"""
 
     assert inject(SKILL, tmp_path).status == "committed"
 
     with pytest.raises(ForgeError) as info:
         inject(SKILL.upper(), tmp_path)
 
-    # 失败原因是名字大小写（源侧精确匹配），而不是既存判定
     assert info.value.code == "usage_error"
-    assert info.value.code != "target_not_empty"
     assert info.value.details["candidates"] == [SKILL]
 
 
-def test_inject_exact_name_ignores_case_variant_target_dir(tmp_path):
-    """目标里存在大小写变体目录时，精确名注入仍按「不存在」处理（不撞 target_not_empty）。"""
+def test_inject_case_variant_target_dir_is_treated_as_existing(tmp_path):
+    """目标里存在大小写变体目录 → 视为既存并拦截（安全不变量，经理裁定 2026-11-29）。
+
+    Windows 大小写不敏感 FS 下 ``HELLO-FORGE/`` 与 ``hello-forge/`` 是同一物理目录：
+    若不拦截，无 --force 的重复注入会绕过 F2 不变量、静默覆盖用户手改内容。
+    """
 
     (tmp_path / SKILL.upper()).mkdir()
 
     result = inject(SKILL, tmp_path)
 
+    assert result.status == "rejected"
+    assert result.error is not None
+    assert result.error["code"] == "target_not_empty"
+    assert result.error["details"]["case_variant"] is True
+    assert result.result["case_variant"] is True
+    assert result.warnings, "case_variant 命中应给出警示"
+    # 未 force：目标内容不得被改动
+    assert not (tmp_path / SKILL.upper() / "SKILL.md").exists()
+
+
+def test_inject_force_overwrites_case_variant_target_dir(tmp_path):
+    """变体目录 + --force：覆盖成功，overwritten 反映物理事实（true）+ case_variant 提示。"""
+
+    variant_dir = tmp_path / SKILL.upper()
+    variant_dir.mkdir()
+    (variant_dir / "SKILL.md").write_text("user edit\n", encoding="utf-8", newline="\n")
+
+    result = inject(SKILL, tmp_path, force=True)
+
     assert result.status == "committed"
-    assert result.result["overwritten"] is False
+    assert result.result["overwritten"] is True
+    assert result.result["case_variant"] is True
+    assert result.warnings, "case_variant 命中应给出警示"
+    # 物理上仍是一个目录：精确名可解析、内容已按包内源重写、verify 通过
     assert verify(SKILL, tmp_path).status == "ok"
+    assert (tmp_path / SKILL / "SKILL.md").read_bytes() == (
+        skill_source(SKILL).joinpath("SKILL.md").read_bytes()
+    )
 
 
 # ---------------------------------------------------------------------------

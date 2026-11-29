@@ -273,3 +273,20 @@ def test_cli_case_variant_skill_name_is_usage_error(tmp_path, capsys):
     receipt = _receipt(captured.out)
     assert receipt["error"]["code"] == "usage_error"
     assert receipt["error"]["details"]["candidates"] == [SKILL]
+
+
+def test_cli_inject_case_variant_target_dir_rejected_exit_1(tmp_path, capsys):
+    """终修 · 安全不变量：变体目录视为既存 → 无 --force 拦截（exit 1，仍恰一行 JSON）。"""
+
+    (tmp_path / SKILL.upper()).mkdir()
+
+    code = run(["skill", "inject", SKILL, "--target", str(tmp_path)])
+
+    assert code == 1
+    captured = capsys.readouterr()
+    receipt = _receipt(captured.out)
+    assert receipt["status"] == "rejected"
+    assert receipt["error"]["code"] == "target_not_empty"
+    assert receipt["error"]["details"]["case_variant"] is True
+    assert receipt["warnings"], "case_variant 警示应出现在回执 envelope"
+    assert not (tmp_path / SKILL.upper() / "SKILL.md").exists()

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 from dataclasses import dataclass, field
 from importlib.resources import files
@@ -322,7 +323,7 @@ def _write_metadata(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _existing_names(parent: Path) -> set[str]:
-    """父目录内的**精确**条目名集合（跨平台统一按大小写敏感语义比较）。"""
+    """父目录内的条目名集合（字面名；大小写比较由调用方按需做 casefold）。"""
 
     try:
         if not parent.is_dir():
@@ -330,6 +331,33 @@ def _existing_names(parent: Path) -> set[str]:
         return {child.name for child in parent.iterdir()}
     except OSError as exc:
         raise _as_io_error(exc, operation="list_target", path=parent) from exc
+
+
+def _case_key(path: Path) -> str:
+    """物理同一性去重键：Windows 大小写不敏感（normcase 小写），POSIX 恒等。"""
+
+    return os.path.normcase(str(path))
+
+
+def _existing_victims(
+    parent: Path,
+    dest: Path,
+    dest_exists: bool,
+    variant_hits: Sequence[str],
+) -> list[Path]:
+    """既存目标的物理路径清单（按物理同一性去重：Windows 变体与精确名同一条目）。
+
+    变体名优先入表：Windows 上 ``dest`` 与变体指向同一物理目录，入表保留**磁盘上的
+    真实大小写**，回执里的 ``existing`` 才反映物理事实。
+    """
+
+    paths: dict[str, Path] = {}
+    for rel in variant_hits:
+        candidate = parent / rel
+        paths.setdefault(_case_key(candidate), candidate)
+    if dest_exists:
+        paths.setdefault(_case_key(dest), dest)
+    return list(paths.values())
 
 
 def inject(
@@ -342,9 +370,14 @@ def inject(
     目标已存在且未 ``force`` → ``rejected``/``target_not_empty``；
     ``force`` 覆盖（先删除旧目录，避免残留文件污染哈希）。
 
-    既存判定按**精确大小写**做（Windows FS 大小写不敏感，``Path.exists()`` 会把
-    ``Hello-Forge`` 误判为 ``hello-forge`` 已存在）；既存路径不是目录 → ``io_error``。
-    任何写盘/读盘的 OSError 都收敛为 ``io_error``（``status="rejected"``），不抛裸 OSError。
+    既存判定（经理裁定 2026-11-29）：**精确名命中 或 大小写变体命中 或 dest.exists()**
+    任一成立即视为既存。理由：Windows 大小写不敏感 FS 下，``Hello-Forge/`` 与
+    ``hello-forge/`` 是**同一物理目录**——若把变体目录当作「不存在」，无 ``--force``
+    的重复注入会绕过 F2「升级默认拒绝」不变量、静默覆盖用户手改内容，且该目录
+    从此 ``verify`` 恒 invalid。安全不变量 > 便利语义。
+
+    既存路径不是目录 → ``io_error``；任何写盘/读盘的 OSError 都收敛为 ``io_error``
+    （``status="rejected"``），不抛裸 OSError。
     """
 
     name = validate_skill_name(skill_name)
@@ -353,20 +386,44 @@ def inject(
 
     parent = Path(target_dir).expanduser()
     dest = parent / name
-    existed = name in _existing_names(parent)
+
+    existing_names = _existing_names(parent)
+    exact_hit = name in existing_names
+    variant_hits = sorted(
+        other
+        for other in existing_names
+        if other != name and other.casefold() == name.casefold()
+    )
+    try:
+        dest_exists = dest.exists()
+    except OSError as exc:
+        raise _as_io_error(exc, operation="stat_target", path=dest) from exc
+
+    # 精确名命中 / 大小写变体命中 / dest.exists() 任一 → 既存
+    existed = exact_hit or bool(variant_hits) or dest_exists
+    # case_variant：物理目录名与目标名不完全一致（Windows 上即同一目录）
+    case_variant = not exact_hit and (bool(variant_hits) or dest_exists)
+
+    warnings: list[str] = []
+    if case_variant:
+        warnings.append(
+            "目标为大小写变体目录，物理上为同一目录（大小写不敏感 FS，如 Windows）"
+        )
 
     if existed:
-        try:
-            dest_is_dir = dest.is_dir()
-        except OSError as exc:
-            raise _as_io_error(exc, operation="stat_target", path=dest) from exc
-        if not dest_is_dir:
-            raise ForgeError(
-                ErrorCode.io_error,
-                f"目标路径已存在且不是目录：{dest}",
-                {"target": str(dest), "kind": "not_a_directory"},
-                status="rejected",
-            )
+        victims = _existing_victims(parent, dest, dest_exists, variant_hits)
+        for victim in victims:
+            try:
+                victim_is_dir = victim.is_dir()
+            except OSError as exc:
+                raise _as_io_error(exc, operation="stat_target", path=victim) from exc
+            if not victim_is_dir:
+                raise ForgeError(
+                    ErrorCode.io_error,
+                    f"目标路径已存在且不是目录：{victim}",
+                    {"target": str(victim), "kind": "not_a_directory"},
+                    status="rejected",
+                )
         if not force:
             return SkillResult(
                 status="rejected",
@@ -375,14 +432,22 @@ def inject(
                     "target": str(dest),
                     "content_sha256": digest,
                     "files": len(entries),
+                    "case_variant": case_variant,
+                    "existing": [victim.name for victim in victims],
                 },
                 error=error_payload(
                     ErrorCode.target_not_empty,
                     f"目标已存在：{dest}（升级/覆盖请显式使用 --force）",
-                    {"target": str(dest)},
+                    {
+                        "target": str(dest),
+                        "case_variant": case_variant,
+                        "existing": [victim.name for victim in victims],
+                    },
                 ),
+                warnings=warnings,
             )
-        _remove_path(dest)
+        for victim in victims:
+            _remove_path(victim)
 
     try:
         dest.mkdir(parents=True, exist_ok=True)
@@ -414,8 +479,10 @@ def inject(
             "files": file_count,
             "content_sha256": digest,
             "overwritten": existed,
+            "case_variant": case_variant,
             "metadata": metadata,
         },
+        warnings=warnings,
     )
 
 
