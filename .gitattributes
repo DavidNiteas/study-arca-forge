@@ -1,0 +1,2 @@
+# 默认一切文本走 LF；程序生成的文本同样必须显式 newline="\n"
+* text=auto eol=lf

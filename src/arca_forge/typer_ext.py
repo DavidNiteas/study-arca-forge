@@ -1,0 +1,251 @@
+"""typer 应用封装：统一回执 + 退出码映射（01 §2.1 功能 4、§2.6 L3）。
+
+铁律：
+* 每个命令只向 **stdout** 写一行 JSON 回执；诊断/进度一律 **stderr**
+* typer/click 对用法错误的默认退出码是 2 —— 本层必须映射为协议退出码 3
+* 命令函数返回 ``(status, result)``（可带第三位 warnings）或带
+  ``status``/``result``/``error`` 的结构化结果对象，或抛 :class:`ForgeError`；
+  封装层负责组装回执、写 stdout、设退出码
+"""
+
+from __future__ import annotations
+
+import functools
+import json
+import sys
+import time
+from typing import Any, Callable, Sequence
+
+import typer
+
+# typer 0.29 起自带 vendored click（`typer._click`，不再依赖外部 click 包）；
+# 退出码映射必须捕获 typer 实际使用的同一套异常类型，故优先取 vendored 版本。
+try:  # pragma: no cover - 现代 typer 走这一支
+    from typer import _click as click
+except ImportError:  # pragma: no cover - 旧版 typer 依赖外部 click
+    import click  # type: ignore[no-redef]
+
+from .protocol import (
+    ErrorCode,
+    ForgeError,
+    Receipt,
+    Timing,
+    error_payload,
+    exit_code_for,
+    iso_now,
+)
+
+#: click 默认用法错误退出码
+CLICK_USAGE_EXIT = 2
+
+#: 协议用法错误退出码
+EXIT_USAGE_ERROR = 3
+
+
+# ---------------------------------------------------------------------------
+# 输出
+# ---------------------------------------------------------------------------
+
+
+def _write_stdout(payload: dict[str, Any]) -> None:
+    """单行 JSON 到 stdout（UTF-8 字节；控制台 GBK 也不影响消费方解析）。"""
+
+    line = json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n"
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is not None:
+        try:
+            buffer.write(line.encode("utf-8"))
+            buffer.flush()
+            sys.stdout.flush()
+            return
+        except (OSError, ValueError):  # pragma: no cover - 非常见 stdout 包装
+            pass
+    try:
+        sys.stdout.write(line)
+    except UnicodeEncodeError:  # pragma: no cover - 无 buffer 的窄编码流
+        sys.stdout.write(json.dumps(payload, ensure_ascii=True, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def emit_receipt(receipt: Receipt) -> None:
+    """把回执写为 stdout 的单行 JSON。"""
+
+    _write_stdout(receipt.to_dict())
+
+
+def emit_diagnostic(message: str) -> None:
+    """人类可读诊断 → stderr（绝不出现在 stdout）。"""
+
+    text = "" if message is None else str(message)
+    try:
+        sys.stderr.write(text + "\n")
+    except UnicodeEncodeError:
+        sys.stderr.write(text.encode("ascii", "backslashreplace").decode("ascii") + "\n")
+    sys.stderr.flush()
+
+
+# ---------------------------------------------------------------------------
+# 命令执行
+# ---------------------------------------------------------------------------
+
+
+def _normalize_outcome(
+    outcome: Any,
+) -> tuple[str, dict[str, Any], dict[str, Any] | None, list[str]]:
+    """把命令函数的返回值归一为 ``(status, result, error, warnings)``。"""
+
+    if isinstance(outcome, tuple):
+        if len(outcome) == 2:
+            status, result = outcome
+            warnings: Sequence[str] = ()
+        elif len(outcome) == 3:
+            status, result, warnings = outcome
+        else:
+            raise TypeError(
+                f"命令返回值元组长度必须为 2 或 3，实际 {len(outcome)}"
+            )
+        return str(status), dict(result or {}), None, list(warnings or [])
+
+    status = getattr(outcome, "status", None)
+    if status is not None and hasattr(outcome, "result"):
+        error = getattr(outcome, "error", None)
+        warnings = getattr(outcome, "warnings", None) or ()
+        return (
+            str(status),
+            dict(getattr(outcome, "result", None) or {}),
+            dict(error) if error else None,
+            list(warnings),
+        )
+
+    if isinstance(outcome, dict):
+        return "ok", dict(outcome), None, []
+
+    raise TypeError(
+        "命令函数必须返回 (status, result)、带 status/result 的结果对象或 dict，"
+        f"实际收到 {type(outcome)!r}"
+    )
+
+
+def execute_command(
+    command: str,
+    fn: Callable[[], Any],
+    *,
+    operation_id: str | None = None,
+) -> tuple[Receipt, int]:
+    """执行命令函数，产出 ``(receipt, exit_code)``；不写 stdout（便于单测）。"""
+
+    started_at = iso_now()
+    clock = time.perf_counter()
+    status: str = "ok"
+    result: dict[str, Any] = {}
+    error: dict[str, Any] | None = None
+    warnings: list[str] = []
+
+    try:
+        outcome = fn()
+    except ForgeError as exc:
+        status = exc.status
+        result = dict(exc.result)
+        error = exc.to_dict()
+        warnings = list(exc.warnings)
+    else:
+        status, result, error, warnings = _normalize_outcome(outcome)
+
+    duration_ms = int(round((time.perf_counter() - clock) * 1000))
+    receipt = Receipt(
+        command=command,
+        status=status,
+        result=result,
+        error=error,
+        warnings=warnings,
+        operation_id=operation_id,
+        timing=Timing(started_at=started_at, duration_ms=duration_ms),
+    )
+    return receipt, exit_code_for(status, error.get("code") if error else None)
+
+
+def receipt_command(name: str, *, operation_id: str | None = None) -> Callable[[Callable[..., Any]], Callable[..., None]]:
+    """装饰器：把命令函数包成「产出单 JSON 回执 + 按协议退出码退出」的 typer 命令。"""
+
+    def decorator(fn: Callable[..., Any]) -> Callable[..., None]:
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> None:
+            receipt, code = execute_command(
+                name, lambda: fn(*args, **kwargs), operation_id=operation_id
+            )
+            emit_receipt(receipt)
+            raise typer.Exit(code)
+
+        return wrapper
+
+    return decorator
+
+
+# ---------------------------------------------------------------------------
+# 应用入口（用法错误映射）
+# ---------------------------------------------------------------------------
+
+
+def _usage_receipt(exc: click.exceptions.UsageError, command: str) -> Receipt:
+    ctx = getattr(exc, "ctx", None)
+    usage = None
+    if ctx is not None:
+        try:
+            usage = ctx.get_usage()
+        except Exception:  # pragma: no cover - click 内部异常不应阻断回执
+            usage = None
+    usage_text = usage.strip() if usage else None
+    return Receipt(
+        command=command,
+        status="rejected",
+        error=error_payload(
+            ErrorCode.usage_error,
+            exc.format_message(),
+            {"usage": usage_text},
+        ),
+        timing=Timing(started_at=iso_now(), duration_ms=0),
+    )
+
+
+def run_app(
+    app: typer.Typer,
+    argv: Sequence[str] | None = None,
+    *,
+    prog_name: str = "af",
+) -> int:
+    """运行 typer 应用并返回协议退出码。
+
+    以 ``standalone_mode=False`` 调用 click，从而捕获 click/typer 的用法错误，
+    把默认的 2 重新映射为协议退出码 3（并补一条 usage_error 回执）。
+    """
+
+    args = list(argv) if argv is not None else None
+    command = " ".join(args if args is not None else sys.argv[1:])
+    click_command = typer.main.get_command(app)
+
+    try:
+        rv = click_command.main(
+            args=args,
+            prog_name=prog_name,
+            standalone_mode=False,
+        )
+    except click.exceptions.UsageError as exc:
+        # 人类可读用法提示 → stderr；机器可读回执 → stdout
+        ctx = getattr(exc, "ctx", None)
+        if ctx is not None:
+            try:
+                emit_diagnostic(ctx.get_usage().strip())
+            except Exception:  # pragma: no cover
+                pass
+        message = (exc.format_message() or "").strip()
+        if message:
+            emit_diagnostic(f"Error: {message}")
+        emit_receipt(_usage_receipt(exc, command))
+        return EXIT_USAGE_ERROR
+    except typer.Exit as exc:
+        return int(getattr(exc, "exit_code", 0) or 0)
+    except typer.Abort:  # pragma: no cover - 中断
+        emit_diagnostic("Aborted!")
+        return 1
+
+    return int(rv) if isinstance(rv, int) else 0

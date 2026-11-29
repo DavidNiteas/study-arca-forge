@@ -15,3 +15,6 @@ arca-forge = "arca_forge.cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/arca_forge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
