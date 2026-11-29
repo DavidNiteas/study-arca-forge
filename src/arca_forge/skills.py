@@ -10,6 +10,11 @@ content_sha256 定义（确定性）：
     按 POSIX 风格相对路径排序（区分大小写、``/`` 分隔），
     哈希输入 = 依次拼接每个文件的 ``relpath + "\\n" + 字节数 + "\\n" + 文件字节``，
     取 SHA-256，输出裸 64 位小写 hex。
+
+skill 内容格式 v1（``docs/skill-format-v1.md``）：``SKILL.md`` 为入口，``topics/`` 为可选
+topic 树，``skill-index.json`` 为**可选**索引清单。索引清单是普通文件，因此其字节天然
+进入上面的 content_sha256（不引入第二套哈希）；本模块额外做**结构校验**
+（:func:`validate_skill_index`），供 ``verify`` 报 ``diff.skill_index_mismatch``。
 """
 
 from __future__ import annotations
@@ -18,6 +23,7 @@ import hashlib
 import json
 import os
 import shutil
+import unicodedata
 from dataclasses import dataclass, field
 from importlib.resources import files
 from importlib.resources.abc import Traversable
@@ -39,6 +45,15 @@ SKILL_META_FILENAME = ".forge-skill.json"
 
 #: 注入元数据 schema
 SKILL_META_SCHEMA = "forge.skill-meta/1"
+
+#: skill 索引清单文件名（可选件；规范见 docs/skill-format-v1.md）
+SKILL_INDEX_FILENAME = "skill-index.json"
+
+#: skill 索引清单 schema
+SKILL_INDEX_SCHEMA = "forge.skill-index/1"
+
+#: 索引问题的两个层级：schema 级（清单本身不合规）判 schema_unsupported，其余判 object_corrupt
+_INDEX_SCHEMA_LEVEL_KINDS = frozenset({"unparsable", "schema", "not_object"})
 
 #: 手写递归时固定跳过的目录名
 _SKIP_DIRS = frozenset({"__pycache__"})
@@ -521,11 +536,260 @@ def _result_from_error(exc: ForgeError, skill_name: str, target: Path) -> SkillR
     )
 
 
+# ---------------------------------------------------------------------------
+# skill 索引清单（skill-index.json）结构校验 —— 格式规范 v1
+# ---------------------------------------------------------------------------
+
+
+def _problem(kind: str, detail: str, **fields: Any) -> dict[str, Any]:
+    payload: dict[str, Any] = {"kind": kind, "detail": detail}
+    payload.update({key: value for key, value in fields.items() if value is not None})
+    return payload
+
+
+@dataclass(frozen=True)
+class SkillIndexReport:
+    """索引清单校验报告（无清单的 skill 是合法的：``present=False`` 且无问题）。"""
+
+    present: bool
+    problems: tuple[dict[str, Any], ...] = ()
+    topic_count: int = 0
+    skill_name: Any = None
+
+    @property
+    def ok(self) -> bool:
+        return not self.problems
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "present": self.present,
+            "topic_count": self.topic_count,
+            "skill_name": self.skill_name,
+            "problems": list(self.problems),
+        }
+
+
+def _is_nfc(text: str) -> bool:
+    return unicodedata.normalize("NFC", text) == text
+
+
+def _check_topic(
+    topic: Any,
+    *,
+    where: str,
+    file_paths: frozenset[str],
+    seen_ids: dict[str, str],
+    problems: list[dict[str, Any]],
+) -> int:
+    """递归校验单个 topic 节点，返回其子树节点数。"""
+
+    if not isinstance(topic, dict):
+        problems.append(_problem("not_object", f"{where} 不是对象", where=where))
+        return 0
+
+    topic_id = topic.get("id")
+    if not isinstance(topic_id, str) or not topic_id.strip():
+        problems.append(_problem("missing_id", f"{where} 缺少非空 id", where=where))
+    else:
+        if topic_id in seen_ids:
+            problems.append(
+                _problem(
+                    "duplicate_id",
+                    f"topic id 重复：{topic_id}（另见 {seen_ids[topic_id]}）",
+                    id=topic_id,
+                    where=where,
+                )
+            )
+        else:
+            seen_ids[topic_id] = where
+
+    title = topic.get("title")
+    if not isinstance(title, str) or not title.strip():
+        problems.append(_problem("missing_title", f"{where} 缺少非空 title", where=where))
+
+    path = topic.get("path")
+    count = 1
+    if not isinstance(path, str) or not path.strip():
+        problems.append(_problem("missing_path", f"{where} 缺少非空 path", where=where))
+    else:
+        if not _is_nfc(path):
+            problems.append(
+                _problem("not_nfc", f"{where} 的 path 未做 NFC 归一化", path=path)
+            )
+        if path not in file_paths:
+            problems.append(
+                _problem(
+                    "dangling_path",
+                    f"{where} 的 path 指向不存在的文件：{path}",
+                    path=path,
+                    where=where,
+                )
+            )
+
+    children = topic.get("children")
+    if children is not None:
+        if not isinstance(children, list):
+            problems.append(
+                _problem("children", f"{where} 的 children 不是数组", where=where)
+            )
+        else:
+            for index, child in enumerate(children):
+                count += _check_topic(
+                    child,
+                    where=f"{where}.children[{index}]",
+                    file_paths=file_paths,
+                    seen_ids=seen_ids,
+                    problems=problems,
+                )
+    return count
+
+
+def validate_skill_index(
+    entries: Sequence[tuple[str, bytes]],
+    *,
+    expected_name: str | None = None,
+) -> SkillIndexReport:
+    """校验 skill 目录内的 ``skill-index.json`` 结构（格式规范 v1）。
+
+    输入是 skill 目录的文件条目（``(posix_relpath, bytes)``），因此同一份实现既能校验
+    包内源、也能校验注入目标。**没有索引清单即合法**（向后兼容，P1.0a 的 hello-forge）。
+
+    校验项（不符项进 ``problems``，由 ``verify`` 汇总为 ``diff.skill_index_mismatch``）：
+
+    * ``schema`` 必须是 ``forge.skill-index/1``，根必须是对象，JSON 必须可解析
+    * ``skill_name`` 必须是非空字符串，且等于查询的 skill 名（``expected_name`` 给出时）
+    * ``topics`` 必须是非空数组；每个节点必有非空 ``id`` / ``title`` / ``path``，
+      ``id`` 全树唯一，``path`` 必须是 skill 目录内真实存在的文件（POSIX relpath）且为 NFC
+    * 可选 ``generated`` 必须是布尔；可选 ``children`` 必须是数组
+    """
+
+    root_entry = next(
+        (data for rel, data in entries if rel == SKILL_INDEX_FILENAME), None
+    )
+    if root_entry is None:
+        return SkillIndexReport(present=False)
+
+    problems: list[dict[str, Any]] = []
+    try:
+        payload = json.loads(root_entry.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        return SkillIndexReport(
+            present=True,
+            problems=(
+                _problem(
+                    "unparsable",
+                    f"{SKILL_INDEX_FILENAME} 不可解析：{type(exc).__name__}: {exc}",
+                    path=SKILL_INDEX_FILENAME,
+                ),
+            ),
+        )
+
+    if not isinstance(payload, dict):
+        return SkillIndexReport(
+            present=True,
+            problems=(
+                _problem(
+                    "not_object",
+                    f"{SKILL_INDEX_FILENAME} 根必须是对象",
+                    path=SKILL_INDEX_FILENAME,
+                ),
+            ),
+        )
+
+    if payload.get("schema") != SKILL_INDEX_SCHEMA:
+        problems.append(
+            _problem(
+                "schema",
+                f"{SKILL_INDEX_FILENAME} schema 不受支持：{payload.get('schema')!r}"
+                f"（期望 {SKILL_INDEX_SCHEMA}）",
+                path=SKILL_INDEX_FILENAME,
+                expected=SKILL_INDEX_SCHEMA,
+            )
+        )
+
+    recorded_name = payload.get("skill_name")
+    if not isinstance(recorded_name, str) or not recorded_name.strip():
+        problems.append(
+            _problem(
+                "skill_name",
+                f"{SKILL_INDEX_FILENAME} 的 skill_name 必须是非空字符串",
+                path=SKILL_INDEX_FILENAME,
+            )
+        )
+    elif expected_name is not None and recorded_name != expected_name:
+        problems.append(
+            _problem(
+                "skill_name",
+                f"{SKILL_INDEX_FILENAME} 的 skill_name 不匹配："
+                f"记录 {recorded_name!r} / 查询 {expected_name!r}",
+                path=SKILL_INDEX_FILENAME,
+                recorded=recorded_name,
+            )
+        )
+
+    if "generated" in payload and not isinstance(payload["generated"], bool):
+        problems.append(
+            _problem(
+                "generated",
+                f"{SKILL_INDEX_FILENAME} 的 generated 必须是布尔",
+                path=SKILL_INDEX_FILENAME,
+            )
+        )
+
+    file_paths = frozenset(rel for rel, _data in entries)
+    seen_ids: dict[str, str] = {}
+    topics = payload.get("topics")
+    topic_count = 0
+    if not isinstance(topics, list) or not topics:
+        problems.append(
+            _problem(
+                "topics",
+                f"{SKILL_INDEX_FILENAME} 的 topics 必须是非空数组",
+                path=SKILL_INDEX_FILENAME,
+            )
+        )
+    else:
+        for index, topic in enumerate(topics):
+            topic_count += _check_topic(
+                topic,
+                where=f"topics[{index}]",
+                file_paths=file_paths,
+                seen_ids=seen_ids,
+                problems=problems,
+            )
+
+    return SkillIndexReport(
+        present=True,
+        problems=tuple(problems),
+        topic_count=topic_count,
+        skill_name=recorded_name,
+    )
+
+
+def _index_error_code(report: SkillIndexReport) -> ErrorCode:
+    """索引问题 → 回执错误码（schema 级 → schema_unsupported，其余 → object_corrupt）。"""
+
+    if any(problem["kind"] in _INDEX_SCHEMA_LEVEL_KINDS for problem in report.problems):
+        return ErrorCode.schema_unsupported
+    return ErrorCode.object_corrupt
+
+
+def _index_message(report: SkillIndexReport) -> str:
+    kinds = sorted({problem["kind"] for problem in report.problems})
+    first = report.problems[0]["detail"] if report.problems else ""
+    return (
+        f"{SKILL_INDEX_FILENAME} 结构不符（{len(report.problems)} 项：{', '.join(kinds)}）；"
+        f"首项：{first}"
+    )
+
+
 def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
     """重算目标目录 content_sha256 并与 metadata 记录比对。
 
     读路径状态：``ok`` / ``invalid``（含差异详情）/ ``unavailable``（读故障）。
     同时交叉校验 metadata 自洽性（``skill_name`` 一致、``files`` 与实际源文件数一致）。
+    目标内含 ``skill-index.json`` 时另做**结构校验**（格式规范 v1）：
+    不符 → ``invalid`` + ``diff.skill_index_mismatch``。
     """
 
     name = validate_skill_name(skill_name)
@@ -636,6 +900,9 @@ def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
 
     actual = content_sha256_of(actual_entries)
 
+    # 格式规范 v1：索引清单结构校验（无清单即合法；清单字节已含在 content_sha256 内）
+    index_report = validate_skill_index(actual_entries, expected_name=name)
+
     # 交叉校验 2：metadata.files 必须等于实际源文件数（源不可读时退回记录值）
     expected_files = len(source_entries) if source_entries is not None else recorded_files
     metadata_mismatch: dict[str, Any] = {}
@@ -649,7 +916,7 @@ def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
             "expected": expected_files,
         }
 
-    if actual == recorded and not metadata_mismatch:
+    if actual == recorded and not metadata_mismatch and index_report.ok:
         return SkillResult(
             status="ok",
             result={
@@ -661,6 +928,10 @@ def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
                 "source_sha256": source_digest,
                 "injected_at": metadata.get("injected_at"),
                 "verified_at": iso_now(),
+                "skill_index": {
+                    "present": index_report.present,
+                    "topic_count": index_report.topic_count,
+                },
             },
         )
 
@@ -677,8 +948,15 @@ def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
         }
     if metadata_mismatch:
         diff["metadata_mismatch"] = metadata_mismatch
+    if index_report.problems:
+        diff["skill_index_mismatch"] = list(index_report.problems)
 
-    if actual != recorded:
+    # 错误码与消息：索引结构问题最具可操作性，优先诊断（哈希差异仍在 result 里可见）
+    error_code = ErrorCode.object_corrupt
+    if index_report.problems:
+        error_code = _index_error_code(index_report)
+        message = _index_message(index_report)
+    elif actual != recorded:
         message = f"content_sha256 不一致：记录 {recorded} / 实际 {actual}"
     else:
         message = (
@@ -697,10 +975,11 @@ def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
             "source_sha256": source_digest,
             "files": len(actual_entries),
             "diff": diff,
+            "skill_index": index_report.to_dict(),
             "verified_at": iso_now(),
         },
         error=error_payload(
-            ErrorCode.object_corrupt,
+            error_code,
             message,
             {"target": str(dest), "diff": diff},
         ),

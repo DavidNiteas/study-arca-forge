@@ -1,10 +1,13 @@
-"""forge CLI 面（typer）：capabilities / skill inject|verify|list / version。
+"""forge CLI 面（typer）：capabilities / skill inject|verify|list / mcp serve / version。
 
 全部命令经 :mod:`arca_forge.typer_ext` 封装：单行 JSON 回执到 stdout，
 诊断到 stderr，退出码走协议映射（用法错误 2 → 3）。
+**唯一例外**：``mcp serve`` 是长驻协议进程，stdout 归 MCP 传输独占，
+故它走 :func:`arca_forge.typer_ext.stdio_command`（不回执、只写 stderr）。
 
 注意：本模块**不使用** ``from __future__ import annotations`` ——
-typer 依赖真实注解对象解析参数，字符串化注解会让封装装饰器失去类型信息。
+typer 依赖真实注解对象解析参数，字符串化注解会让封装装饰器失去类型信息
+（MCP 派生同样读这些注解对象，字符串化会让 ``type_descriptor.annotation`` 退化）。
 """
 
 import sys
@@ -16,12 +19,12 @@ import typer
 from . import PROTOCOL_VERSION, TOOL_ID, __version__
 from .protocol import build_capabilities
 from .skills import inject, list_skills, verify
-from .typer_ext import receipt_command, run_app
+from .typer_ext import receipt_command, run_app, stdio_command
 
 app = typer.Typer(
     add_completion=False,
     no_args_is_help=False,
-    help="study-arca-forge：协议握手 + skill 打包/注入/校验。",
+    help="study-arca-forge：协议握手 + skill 打包/注入/校验 + MCP 桥。",
 )
 
 skill_app = typer.Typer(
@@ -31,12 +34,20 @@ skill_app = typer.Typer(
 )
 app.add_typer(skill_app, name="skill")
 
+mcp_app = typer.Typer(
+    add_completion=False,
+    no_args_is_help=False,
+    help="MCP 桥：自本命令面派生工具，stdio 传输先行。",
+)
+app.add_typer(mcp_app, name="mcp")
+
 #: CLI 命令面（capabilities 握手返回，单一事实源的机器可读投影）
 COMMAND_INDEX = [
     {"name": "capabilities", "summary": "协议握手：工具身份/版本/能力摘要与 skill 清单"},
     {"name": "skill list", "summary": "列举包内 skill（name/files/content_sha256）"},
     {"name": "skill inject", "summary": "把包内 skill 注入目标目录（默认拒绝覆盖，--force 覆盖）"},
     {"name": "skill verify", "summary": "重算目标目录 content_sha256 并与注入元数据比对"},
+    {"name": "mcp serve", "summary": "以 MCP stdio 传输启动桥服务器（长驻；stdout 归协议独占）"},
     {"name": "version", "summary": "工具与协议版本"},
 ]
 
@@ -109,6 +120,21 @@ def skill_verify(
     """重算目标目录 content_sha256 并与注入元数据比对。"""
 
     return verify(name, target)
+
+
+@mcp_app.command("serve")
+@stdio_command("mcp serve")
+def mcp_serve(
+    transport: str = typer.Option(
+        "stdio", "--transport", help="MCP 传输（本批仅 stdio）"
+    ),
+):
+    """以 MCP stdio 传输启动桥服务器（长驻进程；stdout 归协议独占，不产出 CLI 回执）。"""
+
+    # 延迟导入：mcp SDK 较重，普通 CLI 命令不该付这份 import 成本。
+    from .mcp_server import serve_stdio
+
+    serve_stdio(transport=transport)
 
 
 def build_app() -> typer.Typer:

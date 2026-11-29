@@ -7,7 +7,7 @@ name = "study-arca-forge"
 version = "0.1.0"
 description = "Study Arca family agent-integration runtime: CLI receipt protocol, skill pack/inject/verify, MCP bridge"
 requires-python = ">=3.11"
-dependencies = ["typer>=0.12"]
+dependencies = ["typer>=0.12", "mcp>=2.0"]
 
 [project.scripts]
 af = "arca_forge.cli:main"

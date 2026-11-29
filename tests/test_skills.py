@@ -10,6 +10,7 @@ import pytest
 
 from arca_forge.protocol import ForgeError
 from arca_forge.skills import (
+    SKILL_INDEX_FILENAME,
     SKILL_META_FILENAME,
     SKILL_META_SCHEMA,
     collect_source_entries,
@@ -18,11 +19,13 @@ from arca_forge.skills import (
     inject,
     list_skills,
     skill_source,
+    validate_skill_index,
     validate_skill_name,
     verify,
 )
 
 SKILL = "hello-forge"
+INDEXED = "demo-indexed"
 
 
 def _manual_content_sha256(name: str) -> str:
@@ -434,3 +437,130 @@ def test_verify_metadata_with_bom_parses(tmp_path):
 
     assert result.status == "ok"
     assert result.error is None
+
+
+# ---------------------------------------------------------------------------
+# 格式规范 v1：skill-index.json 结构校验（docs/skill-format-v1.md）
+# ---------------------------------------------------------------------------
+
+
+def _rewrite_index(tmp_path, payload) -> None:
+    path = tmp_path / INDEXED / SKILL_INDEX_FILENAME
+    path.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+
+
+def _load_index(tmp_path) -> dict:
+    path = tmp_path / INDEXED / SKILL_INDEX_FILENAME
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_verify_indexed_skill_ok(tmp_path):
+    assert inject(INDEXED, tmp_path).status == "committed"
+
+    result = verify(INDEXED, tmp_path)
+
+    assert result.status == "ok"
+    assert result.error is None
+    assert result.result["skill_index"] == {"present": True, "topic_count": 2}
+    assert (tmp_path / INDEXED / "topics" / "overview.md").is_file()
+
+
+def test_skill_without_index_is_valid(tmp_path):
+    """向后兼容：无 skill-index.json 的 skill 合法（hello-forge 即此类）。"""
+
+    assert inject(SKILL, tmp_path).status == "committed"
+
+    result = verify(SKILL, tmp_path)
+
+    assert result.status == "ok"
+    assert result.result["skill_index"] == {"present": False, "topic_count": 0}
+    assert not (tmp_path / SKILL / SKILL_INDEX_FILENAME).exists()
+
+
+def test_verify_index_bad_schema(tmp_path):
+    inject(INDEXED, tmp_path)
+    payload = _load_index(tmp_path)
+    payload["schema"] = "forge.skill-index/999"
+    _rewrite_index(tmp_path, payload)
+
+    result = verify(INDEXED, tmp_path)
+
+    assert result.status == "invalid"
+    assert result.error["code"] == "schema_unsupported"
+    problems = result.result["diff"]["skill_index_mismatch"]
+    assert [item["kind"] for item in problems] == ["schema"]
+
+
+def test_verify_index_dangling_path(tmp_path):
+    inject(INDEXED, tmp_path)
+    payload = _load_index(tmp_path)
+    payload["topics"][1]["path"] = "topics/missing.md"
+    _rewrite_index(tmp_path, payload)
+
+    result = verify(INDEXED, tmp_path)
+
+    assert result.status == "invalid"
+    assert result.error["code"] == "object_corrupt"
+    problems = result.result["diff"]["skill_index_mismatch"]
+    assert [item["kind"] for item in problems] == ["dangling_path"]
+    assert problems[0]["path"] == "topics/missing.md"
+
+
+def test_verify_index_missing_id(tmp_path):
+    inject(INDEXED, tmp_path)
+    payload = _load_index(tmp_path)
+    del payload["topics"][0]["id"]
+    _rewrite_index(tmp_path, payload)
+
+    result = verify(INDEXED, tmp_path)
+
+    assert result.status == "invalid"
+    assert result.error["code"] == "object_corrupt"
+    problems = result.result["diff"]["skill_index_mismatch"]
+    assert [item["kind"] for item in problems] == ["missing_id"]
+    assert problems[0]["where"] == "topics[0]"
+
+
+def test_index_file_bytes_are_covered_by_content_sha256(tmp_path):
+    """索引清单是普通文件：字节漂移即哈希漂移（证明不需要第二套哈希）。"""
+
+    inject(INDEXED, tmp_path)
+    path = tmp_path / INDEXED / SKILL_INDEX_FILENAME
+    original = path.read_bytes()
+    # 只在 JSON 里加一个空白：结构完全等价，仅字节变化
+    path.write_bytes(original.replace(b'"generated": false', b'"generated": false '))
+
+    result = verify(INDEXED, tmp_path)
+
+    assert result.status == "invalid"
+    assert result.result["diff"]["hash_mismatch"] == [SKILL_INDEX_FILENAME]
+
+
+def test_validate_skill_index_nfc_rule():
+    """path 未做 NFC 归一化 → not_nfc（tech-deep-dive §3.2.6 的规范落点）。"""
+
+    nfd_path = "topics/cafe\u0301.md"
+    nfc_path = "topics/caf\u00e9.md"
+
+    def entries_for(path_text: str):
+        payload = {
+            "schema": "forge.skill-index/1",
+            "skill_name": INDEXED,
+            "topics": [{"id": "a", "title": "A", "path": path_text}],
+        }
+        return [
+            (SKILL_INDEX_FILENAME, json.dumps(payload).encode("utf-8")),
+            (path_text, b"# a\n"),
+        ]
+
+    nfd_report = validate_skill_index(entries_for(nfd_path), expected_name=INDEXED)
+    nfc_report = validate_skill_index(entries_for(nfc_path), expected_name=INDEXED)
+
+    assert nfd_report.present is True
+    assert [item["kind"] for item in nfd_report.problems] == ["not_nfc"]
+    assert nfc_report.ok is True
+    assert nfc_report.problems == ()

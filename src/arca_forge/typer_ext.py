@@ -7,6 +7,8 @@
 * 命令函数返回 ``(status, result)``（可带第三位 warnings）或带
   ``status``/``result``/``error`` 的结构化结果对象，或抛 :class:`ForgeError`；
   封装层负责组装回执、写 stdout、设退出码
+* **唯一例外**：长驻协议进程（``af mcp serve``）的 stdout 归传输层独占，
+  走 :func:`stdio_command` —— 不回执、只写 stderr（见该装饰器注释）
 """
 
 from __future__ import annotations
@@ -183,6 +185,58 @@ def receipt_command(name: str, *, operation_id: str | None = None) -> Callable[[
     return decorator
 
 
+def stdio_command(name: str) -> Callable[[Callable[..., Any]], Callable[..., None]]:
+    """装饰器：长驻协议命令——**豁免「stdout 单行 JSON 回执」纪律**。
+
+    例外理由（01 §2.1 功能 5，stdio 传输先行）：``af mcp serve`` 的 stdout 是 MCP
+    传输的独占通道（JSON-RPC 帧逐行写入），任何回执或诊断混进去都会破坏握手。
+    因此本装饰器的契约与 :func:`receipt_command` 相反：
+
+    * 正常返回 → 静默退出（退出码 0），**不写 stdout**
+    * 抛 :class:`ForgeError` → 只写 stderr，退出码按协议映射，**不产出回执**
+    * 其他异常 → stderr 打 traceback，退出码 4（``EXIT_INTERNAL``）
+    * Ctrl-C / ``typer.Abort`` → stderr 一句，退出码 4（与 :func:`run_app` 的 abort 分支同口径）
+
+    例外清单只此一处；新增长驻命令时必须复用本装饰器并在此登记理由。
+    """
+
+    def decorator(fn: Callable[..., Any]) -> Callable[..., None]:
+        @functools.wraps(fn)
+        def wrapper(*args: Any, **kwargs: Any) -> None:
+            try:
+                fn(*args, **kwargs)
+            except typer.Exit:
+                raise
+            except ForgeError as exc:
+                emit_diagnostic(f"{name}: {exc.message}")
+                raise typer.Exit(exit_code_for(exc.status, exc.code)) from exc
+            except (KeyboardInterrupt, typer.Abort):
+                emit_diagnostic(f"{name}: aborted")
+                raise typer.Exit(EXIT_INTERNAL) from None
+            except Exception as exc:  # 兜底：不向 stdout 写任何字节
+                emit_diagnostic(traceback.format_exc())
+                emit_diagnostic(f"{name}: {type(exc).__name__}: {exc}")
+                raise typer.Exit(EXIT_INTERNAL) from exc
+            raise typer.Exit(0)
+
+        # 标记：run_app 的用法错误分支据此同样豁免回执（见 is_stdio_exempt_command）
+        wrapper.__stdio_exempt__ = True  # type: ignore[attr-defined]
+        return wrapper
+
+    return decorator
+
+
+#: 长驻协议命令的标记属性名（装饰器写在函数对象上，click 命令对象经 callback 透出）
+STDIO_EXEMPT_ATTR = "__stdio_exempt__"
+
+
+def is_stdio_exempt_command(command: Any) -> bool:
+    """判定 click 命令对象是否为 :func:`stdio_command` 装饰的长驻协议命令。"""
+
+    callback = getattr(command, "callback", None)
+    return bool(getattr(callback, STDIO_EXEMPT_ATTR, False))
+
+
 # ---------------------------------------------------------------------------
 # 应用入口（用法错误映射）
 # ---------------------------------------------------------------------------
@@ -245,6 +299,10 @@ def run_app(
         message = (exc.format_message() or "").strip()
         if message:
             emit_diagnostic(f"Error: {message}")
+        if is_stdio_exempt_command(getattr(ctx, "command", None)):
+            # 长驻协议命令的用法错误同样豁免：stdout 一个字节都不写（协议通道纪律），
+            # 诊断已全部落到 stderr；进程立即以协议退出码 3 结束。
+            return EXIT_USAGE_ERROR
         emit_receipt(_usage_receipt(exc, command))
         return EXIT_USAGE_ERROR
     except typer.Exit as exc:
