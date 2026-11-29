@@ -10,7 +10,26 @@
 3. **白名单制**：只有 :data:`COMMAND_POLICY` 里登记且未标 ``irreversible`` 的命令才成为工具；
    写类工具额外带 ``confirmed: bool = False``，``confirmed=false`` 时**不执行**，
    直接回 ``rejected`` + ``operation_conflict`` 回执，``result`` 里给出预演说明。
+   ``confirmed`` 是 **fail-closed** 闸：只认真正的 ``bool``，字符串 ``"false"``/``"0"``
+   一律拒绝（否则 ``bool("false") is True`` 一个字符串就能放行写操作）。
+   注：MCP 传输层的 Pydantic 校验会先把 JSON 的 ``true``/``false``（以及少数可强转的
+   ``"true"``/``"0"`` 之类）归一成 ``bool`` 再进来，此时放行是调用方显式意图；
+   本闸守的是**直接调用**（脚本/测试/未来 HTTP 承载）与不可强转值这两条路径。
 4. **命名**：``arca__forge__<command_underscore>``（宿主内防撞命名空间，见 §2.6）。
+5. **路径语义**：CLI 的 ``--target`` 等路径参数按 **绝对路径** 传给子进程——相对路径会相对
+   *服务器进程的 cwd* 解析，而宿主对 MCP 服务器的启动目录没有任何约定，宿主与用户
+   看到的「当前目录」不是同一个。工具描述里对此有明示。
+
+回执来源与例外（诚实口径）：
+
+* **主路径**：CLI 子进程写出的 ``forge.cli-receipt/1`` 行，逐字符原样返回。
+* **例外一**：``confirmed=false`` 的预演回执（本桥按 L3 纪律自造，走 ``execute_command``）。
+* **例外二**：子进程没跑到协议层（超时 / 启动失败 / stdout 非 UTF-8 / 无回执行）时，
+  本桥自造 ``indeterminate`` + ``io_error`` 回执，``result.bridge="transport_failure"``。
+* **例外三**：参数无法翻译成 argv（缺必需参数、位置参数空洞、``confirmed`` 非 bool）时，
+  自造 ``rejected`` + ``usage_error`` 回执——这些是**桥的参数面**错误，CLI 根本没被调用，
+  没有 CLI 回执可透传；details 里一定带 ``parameter``，且 ``result`` 里**不含业务字段**。
+* 除上述三例外，桥不改写任何字段：不改 status、不重算哈希、不解释 result。
 
 本模块**不 import ``mcp``**：派生与调用是纯 SDK 无关逻辑，服务器装配在 :mod:`arca_forge.mcp_server`。
 """
@@ -281,10 +300,33 @@ def _derive_param(param: Any) -> ToolParam:
     )
 
 
-def derive_surface(app: typer.Typer) -> Surface:
-    """遍历 typer 命令树，产出白名单内的工具规格与被排除清单。"""
+def derive_surface(
+    app: typer.Typer,
+    *,
+    policy: Mapping[str, CommandPolicy] | None = None,
+) -> Surface:
+    """遍历 typer 命令树，产出白名单内的工具规格与被排除清单。
 
+    ``policy`` 默认取全局 :data:`COMMAND_POLICY`（描述 ``cli.py`` 的命令面）；
+    只有测试会用自定义表——白名单与命令面必须**成对**出现，否则下面第二条自检会报错。
+
+    两处**派生自检**（都抛 ``ForgeError``，绝不静默返回空表面）：
+
+    * 根不是命令组（单命令 ``TyperCommand``）→ ``capability_unsupported``：
+      本桥的工具面按「命令组 → 多工具」建模，单命令根会让派生结果为空而无人察觉。
+    * 白名单里有命令路径没在命令树里出现（拼错的策略键）→ ``capability_unsupported``：
+      策略表与命令面不一致属于配置错误，静默丢弃等于悄悄少注册工具。
+    """
+
+    table: Mapping[str, CommandPolicy] = COMMAND_POLICY if policy is None else policy
     root = typer.main.get_command(app)
+    if getattr(root, "commands", None) is None:
+        raise ForgeError(
+            ErrorCode.capability_unsupported,
+            "MCP 派生要求命令面根为命令组（多命令），实际是单命令应用",
+            {"root_command": getattr(root, "name", None)},
+        )
+
     state = _WalkState()
 
     def walk(group: click.Command, path: tuple[str, ...]) -> None:
@@ -302,17 +344,17 @@ def derive_surface(app: typer.Typer) -> Surface:
                 walk(command, current)
                 continue
             command_name = " ".join(current)
-            policy = COMMAND_POLICY.get(command_name)
-            if policy is None:
+            policy_entry = table.get(command_name)
+            if policy_entry is None:
                 state.excluded.append(
                     {"command": command_name, "reason": "白名单未登记（默认拒绝）"}
                 )
                 continue
-            if policy.irreversible:
+            if policy_entry.irreversible:
                 state.excluded.append(
                     {
                         "command": command_name,
-                        "reason": policy.reason or "不可逆/需人工确认，不进 MCP 面",
+                        "reason": policy_entry.reason or "不可逆/需人工确认，不进 MCP 面",
                     }
                 )
                 continue
@@ -321,11 +363,23 @@ def derive_surface(app: typer.Typer) -> Surface:
                     command_path=current,
                     description=_describe(command),
                     params=tuple(_derive_param(param) for param in command.params),
-                    policy=policy,
+                    policy=policy_entry,
                 )
             )
 
     walk(root, ())
+
+    covered = {spec.command_name for spec in state.tools} | {
+        item["command"] for item in state.excluded
+    }
+    orphans = sorted(set(table) - covered)
+    if orphans:
+        raise ForgeError(
+            ErrorCode.capability_unsupported,
+            f"白名单登记的命令不在命令面内（疑似拼写错误）：{', '.join(orphans)}",
+            {"orphans": orphans, "commands": sorted(covered)},
+        )
+
     state.tools.sort(key=lambda spec: spec.command_path)
     state.excluded.sort(key=lambda item: item["command"])
     return Surface(tools=tuple(state.tools), excluded=tuple(state.excluded))
@@ -422,6 +476,9 @@ def cli_command(argv: Sequence[str]) -> list[str]:
 def run_cli(argv: Sequence[str], *, timeout: float = DEFAULT_TIMEOUT_SECONDS) -> CliRun:
     """执行 CLI 子进程（stdout/stderr 分离捕获）。
 
+    **stdin 一律 ``DEVNULL``**（经理裁定 D4）：stdio 传输下本进程的 stdin 是 MCP 帧通道，
+    子 CLI 若继承它就会把协议帧当自己的输入读走（一次 read 就能静默吞掉宿主请求）。
+
     **stdout 严格按 UTF-8 解码**：回执要「原样透传」，替换式解码等于篡改内容，
     因此非 UTF-8 字节直接抛 :class:`UnicodeDecodeError`（由调用方收敛为传输故障）。
     stderr 只作诊断，宽容解码（``replace``）。
@@ -432,6 +489,7 @@ def run_cli(argv: Sequence[str], *, timeout: float = DEFAULT_TIMEOUT_SECONDS) ->
     command = cli_command(argv)
     completed = subprocess.run(
         command,
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         timeout=timeout,
         check=False,
@@ -447,13 +505,15 @@ def run_cli(argv: Sequence[str], *, timeout: float = DEFAULT_TIMEOUT_SECONDS) ->
 
 
 def extract_receipt_text(stdout: str) -> str | None:
-    """从 stdout 里取回执行文本（**原样字符**，不重新序列化）。
+    """从 stdout 里取回回执文本（**原样字符**，不重新序列化）。
 
-    CLI 契约是「恰好一行 JSON」；这里仍从后往前找，容忍上游意外多打的日志行，
-    只认 schema 为 ``forge.cli-receipt/1`` 的对象。
+    CLI 契约是「恰好一行 JSON + ``\\n``」；切分只用 ``split("\\n")``（经理裁定 D6）：
+    ``str.splitlines()`` 还会在 U+2028/U+2029 等字符处切断，而这些字符**可以合法**出现在
+    JSON 字符串内部——用它切分会把一条完整回执劈成两半。这里仍从后往前找，
+    容忍上游意外多打的日志行，只认 schema 为 ``forge.cli-receipt/1`` 的对象。
     """
 
-    for line in reversed(stdout.splitlines()):
+    for line in reversed(stdout.split("\n")):
         text = line.strip()
         if not text:
             continue
@@ -487,6 +547,24 @@ def _transport_receipt(
         error=error_payload(ErrorCode.io_error, message, dict(details)),
         timing=Timing(started_at=iso_now(), duration_ms=0),
     )
+    return receipt.to_json()
+
+
+def _argument_receipt(spec: ToolSpec, message: str, details: Mapping[str, Any]) -> str:
+    """桥参数面错误回执（例外三）：CLI **未被调用**，因此没有 CLI 回执可透传。
+
+    只出现于「参数无法翻译成 argv」这一类（缺必需参数 / 位置参数空洞 / ``confirmed``
+    非布尔），details 必带 ``parameter``；``result`` 里不含任何业务字段。
+    """
+
+    def _fail() -> tuple[str, dict[str, Any]]:
+        raise ForgeError(
+            ErrorCode.usage_error,
+            message,
+            {"command": spec.command_name, **dict(details)},
+        )
+
+    receipt, _ = execute_command(spec.command_name, _fail)
     return receipt.to_json()
 
 
@@ -529,13 +607,24 @@ def invoke_tool(
     """执行工具并返回**工具结果文本**（CLI 回执原文）。
 
     * 写类工具 ``confirmed=False`` → 预演回执（rejected / operation_conflict）
+    * ``confirmed`` 不是布尔（如 ``"false"`` / ``0``）→ rejected / usage_error（fail-closed，不执行）
     * 参数无法翻译成 argv → rejected / usage_error
-    * 子进程超时/启动失败 → indeterminate / io_error（桥侧传输事实）
+    * 子进程超时/启动失败/非 UTF-8 → indeterminate / io_error（桥侧传输事实）
     * 其余 → CLI 的 ``forge.cli-receipt/1`` 原文
     """
 
     raw = dict(arguments or {})
-    confirmed = bool(raw.pop(CONFIRM_PARAM, False))
+    flag = raw.pop(CONFIRM_PARAM, False)
+
+    # fail-closed（经理裁定 D1）：只认真正的 bool。绝不 bool() 强转——
+    # bool("false") is True，一个字符串就能把写操作放行。
+    if not isinstance(flag, bool):
+        return _argument_receipt(
+            spec,
+            f"{CONFIRM_PARAM} 必须是布尔值，收到 {type(flag).__name__}：{flag!r}",
+            {"parameter": CONFIRM_PARAM, "received_type": type(flag).__name__},
+        )
+    confirmed = flag is True
 
     try:
         argv = build_argv(spec, raw)
@@ -582,6 +671,7 @@ def invoke_tool(
     if text is not None:
         return text
 
+    stderr_lines = [line for line in run.stderr.split("\n") if line.strip()]
     return _transport_receipt(
         spec,
         f"CLI 子进程未产出 forge.cli-receipt/1 回执（exit={run.returncode}）",
@@ -589,7 +679,7 @@ def invoke_tool(
             "argv": list(argv),
             "exit_code": run.returncode,
             "stdout_bytes": len(run.stdout),
-            "stderr_tail": run.stderr.strip().splitlines()[-1] if run.stderr.strip() else "",
+            "stderr_tail": stderr_lines[-1] if stderr_lines else "",
         },
         argv,
     )

@@ -13,21 +13,24 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 import typer
 
 from arca_forge import mcp_bridge
-from arca_forge.cli import app, run
+from arca_forge.cli import COMMAND_INDEX, app, run
 from arca_forge.mcp_bridge import (
     COMMAND_POLICY,
     CONFIRM_PARAM,
     TOOL_PREFIX,
     CliRun,
+    CommandPolicy,
     build_argv,
     derive_surface,
     extract_receipt_text,
     invoke_tool,
 )
 from arca_forge.mcp_server import build_server
+from arca_forge.protocol import ForgeError
 
 SKILL = "hello-forge"
 ROOT = Path(__file__).resolve().parents[1]
@@ -132,12 +135,68 @@ def test_unregistered_command_is_excluded_by_default():
     def version_alias() -> None:  # pragma: no cover - 只用于派生
         """已登记白名单的命令。"""
 
-    surface = derive_surface(extra)
+    # 白名单与命令面成对给：全局 COMMAND_POLICY 描述的是 cli.py 的命令面，
+    # 套到自定义应用上会触发「白名单登记的命令不在命令面内」自检（见下一条测试）。
+    surface = derive_surface(extra, policy={"version": CommandPolicy(reason="只读直通")})
 
     assert surface.tool_names() == [TOOL_PREFIX + "version"]
     reasons = {item["command"]: item["reason"] for item in surface.excluded}
     assert "secret" in reasons
     assert "白名单未登记" in reasons["secret"]
+
+
+def test_single_command_root_is_rejected():
+    """D2：根是单命令（TyperCommand）→ 显式报错，不静默返回空表面。"""
+
+    single = typer.Typer(add_completion=False, no_args_is_help=False)
+
+    @single.command("only")
+    def only() -> None:  # pragma: no cover - 只用于派生
+        """唯一命令。"""
+
+    with pytest.raises(ForgeError) as info:
+        derive_surface(single, policy={})
+
+    assert info.value.code == "capability_unsupported"
+    assert "单命令" in info.value.message
+
+
+def test_orphan_policy_key_is_rejected():
+    """D2：白名单里拼错的命令路径不再静默消失。"""
+
+    app2 = typer.Typer(add_completion=False, no_args_is_help=False)
+
+    @app2.command("version")
+    def version_cmd() -> None:  # pragma: no cover - 只用于派生
+        """版本。"""
+
+    @app2.command("extra")
+    def extra_cmd() -> None:  # pragma: no cover - 只用于派生
+        """额外命令。"""
+
+    policy = {
+        "version": CommandPolicy(reason="只读直通"),
+        "skill injectt": CommandPolicy(write=True),  # 故意拼错
+    }
+
+    with pytest.raises(ForgeError) as info:
+        derive_surface(app2, policy=policy)
+
+    assert info.value.code == "capability_unsupported"
+    assert info.value.details["orphans"] == ["skill injectt"]
+
+
+def test_command_index_matches_cli_face():
+    """D9：capabilities 的 COMMAND_INDEX 必须与 typer 命令面逐条一致（防漂移）。"""
+
+    surface = _surface()
+    walked = {spec.command_name for spec in surface.tools} | {
+        item["command"] for item in surface.excluded
+    }
+    indexed = {item["name"] for item in COMMAND_INDEX}
+
+    assert indexed == walked
+    assert len(COMMAND_INDEX) == len(indexed), "COMMAND_INDEX 不得有重复条目"
 
 
 # ---------------------------------------------------------------------------
@@ -212,6 +271,27 @@ def test_write_tool_confirmed_is_not_forwarded_to_cli(tmp_path):
     payload = _receipt(invoke_tool(spec, {"name": SKILL, "target": tmp_path}))
     assert payload["status"] == "rejected"
     assert payload["error"]["code"] == "operation_conflict"
+
+
+@pytest.mark.parametrize("bogus", ["false", "true", "0", "1", 0, 1, None])
+def test_write_tool_confirmed_must_be_bool(tmp_path, bogus):
+    """D1 fail-closed：非布尔 confirmed 一律拒绝（``bool("false") is True`` 不得放行）。
+
+    语义取 ``usage_error``（调用组）：这是**调用方参数形状错误**，不是操作冲突；
+    它与 ``operation_conflict`` 的区别是：前者「你给的确认值不合法」，后者「你还没确认」。
+    """
+
+    spec = _spec("skill inject")
+
+    payload = _receipt(
+        invoke_tool(spec, {"name": SKILL, "target": tmp_path, CONFIRM_PARAM: bogus})
+    )
+
+    assert payload["status"] == "rejected"
+    assert payload["error"]["code"] == "usage_error"
+    assert payload["error"]["details"]["parameter"] == CONFIRM_PARAM
+    assert payload["error"]["details"]["received_type"] == type(bogus).__name__
+    assert not (tmp_path / SKILL).exists(), "确认值不合法时绝不能落盘"
 
 
 # ---------------------------------------------------------------------------
@@ -310,6 +390,42 @@ def test_run_cli_decodes_utf8_stdout_strictly():
     payload = json.loads(run_result.stdout)
     assert payload["schema"] == "forge.cli-receipt/1"
     assert "\\u" not in run_result.stdout, "回执应是真实 UTF-8 文本（非转义 ascii）"
+
+
+def test_run_cli_detaches_child_stdin(monkeypatch):
+    """D4：子 CLI 的 stdin 必须是 DEVNULL，绝不继承 MCP 传输的 stdin（否则会吞协议帧）。"""
+
+    captured: dict[str, object] = {}
+
+    class _Completed:
+        returncode = 0
+        stdout = b'{"schema":"forge.cli-receipt/1","status":"ok"}\n'
+        stderr = b""
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        captured.update(kwargs)
+        return _Completed()
+
+    monkeypatch.setattr(mcp_bridge.subprocess, "run", fake_run)
+
+    run_result = mcp_bridge.run_cli(["version"])
+
+    assert captured["stdin"] is subprocess.DEVNULL
+    assert captured["capture_output"] is True
+    assert captured["timeout"] == mcp_bridge.DEFAULT_TIMEOUT_SECONDS
+    assert run_result.stdout == '{"schema":"forge.cli-receipt/1","status":"ok"}\n'
+
+
+def test_extract_receipt_text_survives_unicode_line_separators():
+    """D6：切分只认 ``\\n``——U+2028 在 JSON 字符串里合法，用 splitlines() 会劈开回执。"""
+
+    text = '{"schema":"forge.cli-receipt/1","status":"ok","result":{"note":"a\u2028b\u2029c"}}'
+    stdout = text + "\n"
+
+    assert extract_receipt_text(stdout) == text
+    # 对照：splitlines() 会把同一条回执切成 3 段（这正是修掉的行为）
+    assert len(stdout.splitlines()) == 3
 
 
 # ---------------------------------------------------------------------------

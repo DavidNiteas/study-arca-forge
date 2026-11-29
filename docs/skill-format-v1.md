@@ -34,6 +34,12 @@
 - 必须含「先读哪个 topic」的指路表：没有索引清单时它是唯一的导航权威。
 - 正文使用 UTF-8、LF 换行（跨平台一致；Windows 上禁止写成 CRLF）。
 
+> **规范与实现的差（诚实声明）**：`SKILL.md` 的**存在性校验当前不强制**——
+> `af skill verify` 目前只校验注入元数据 + `content_sha256` + （有则）`skill-index.json` 结构，
+> 不检查「目录里是否有 SKILL.md」。该校验属刀三的实现跟随批次（与索引生成器同批），
+> 在此之前「SKILL.md 必需」是本规范的**约定**，不是自动拦截项。
+> 缺 `SKILL.md` 时 `content_sha256` 仍会与注入记录不符（哈希覆盖全部文件），故漂移并非不可见。
+
 ### 1.2 `topics/`
 
 - 一层目录即可满足 v1；更深层级用 `topics/<子目录>/…` 表达，路径同样是 POSIX 相对路径。
@@ -160,11 +166,16 @@ topic 节点：
 - 有不符 → `status=invalid`；`result.diff.skill_index_mismatch` = 问题数组（每条含 `kind` / `detail`）；
   `error.code`：schema 级问题（`unparsable` / `not_object` / `schema`）→ `schema_unsupported`，
   其余 → `object_corrupt`；`error.message` 汇总问题数与首项。
+- **退出码后果**：`schema_unsupported` 属调用组 → `af` 退出码 **3**；`object_corrupt` 属存储/损坏组
+  → 退出码 **4**。两者都意味着 `status=invalid`，`invalid` 本身不带这一区别，宿主/脚本除退出码外
+  应同时看 `error.code`。
 - 索引问题与会话哈希差异同时存在时，**索引问题优先决定 `error.code` 与消息**
   （它更具可操作性）；哈希两侧数值仍完整保留在 `result.recorded_sha256` / `actual_sha256` 里。
 
 skill 名本身仍按 P1.0a 规则**精确大小写**匹配（Windows 大小写不敏感 FS 下不许静默命中变体）；
 该规则同样适用于清单内的 `skill_name`。
+
+`SKILL.md` 存在性校验**当前不强制**（见 §1.1 的差声明）；本表就是 `verify` 实际执行的**全部**结构校验项。
 
 ## 6. 参照实现与测试
 

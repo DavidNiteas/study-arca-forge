@@ -38,7 +38,9 @@ INSTRUCTIONS = (
     "先读 status（读路径 ok/unavailable/invalid，写路径 committed/rejected/indeterminate/partial）"
     "与 error.code，不要依赖失败时的 result 字段。"
     "写类工具（名字含 skill_inject）默认 confirmed=false，只返回预演回执；"
-    "确认计划后再以 confirmed=true 重试。"
+    "确认计划后再以 confirmed=true 重试；预演细节可用 skill_list / capabilities 查询。"
+    "路径参数（如 target）必须传**绝对路径**：相对路径会相对服务器进程的工作目录解析，"
+    "而宿主的「当前目录」与服务器进程 cwd 不是同一个概念。"
     f"协议版本 {PROTOCOL_VERSION}；工具命名 {TOOL_PREFIX}<command>。"
 )
 
