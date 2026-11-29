@@ -17,6 +17,7 @@ import functools
 import sys
 import time
 import traceback
+from contextvars import ContextVar
 from typing import Any, Callable, Sequence
 
 import typer
@@ -28,6 +29,7 @@ try:  # pragma: no cover - 现代 typer 走这一支
 except ImportError:  # pragma: no cover - 旧版 typer 依赖外部 click
     import click  # type: ignore[no-redef]
 
+from . import TOOL_ID
 from .protocol import (
     ErrorCode,
     ForgeError,
@@ -40,6 +42,17 @@ from .protocol import (
 
 #: 协议用法错误退出码（click/typer 默认是 2，本层刻意改写为 3）
 EXIT_USAGE_ERROR = 3
+
+#: 当前进程内回执 envelope 的 ``tool`` 身份。
+#: ``run_app(tool_id=...)`` 在调用期间设置；缺省（None）回落 forge 自身 TOOL_ID。
+_RECEIPT_TOOL: ContextVar[str | None] = ContextVar("arca_forge_receipt_tool", default=None)
+
+
+def _receipt_tool() -> str:
+    """回执 envelope 的 ``tool`` 字段取值：显式传入者优先，否则回落 forge 身份。"""
+
+    return _RECEIPT_TOOL.get() or TOOL_ID
+
 
 
 # ---------------------------------------------------------------------------
@@ -164,6 +177,7 @@ def execute_command(
         warnings=warnings,
         operation_id=operation_id,
         timing=Timing(started_at=started_at, duration_ms=duration_ms),
+        tool=_receipt_tool(),
     )
     return receipt, exit_code_for(status, error.get("code") if error else None)
 
@@ -260,6 +274,7 @@ def _usage_receipt(exc: click.exceptions.UsageError, command: str) -> Receipt:
             {"usage": usage_text},
         ),
         timing=Timing(started_at=iso_now(), duration_ms=0),
+        tool=_receipt_tool(),
     )
 
 
@@ -268,15 +283,36 @@ def run_app(
     argv: Sequence[str] | None = None,
     *,
     prog_name: str = "af",
+    tool_id: str | None = None,
 ) -> int:
     """运行 typer 应用并返回协议退出码。
 
     以 ``standalone_mode=False`` 调用 click，从而捕获 click/typer 的用法错误，
     把默认的 2 重新映射为协议退出码 3（并补一条 usage_error 回执）。
 
+    ``tool_id``：回执 envelope 的 ``tool`` 身份。**回执的 tool 必须标识被调用的工具**，
+    因此消费 forge 封装的家族成员（如 arca-wiki）必须传入自己的 TOOL_ID；
+    缺省 None 时回落 forge 自身 TOOL_ID（向后兼容）。
+
     兜底契约：**任何**未捕获异常也必须产出一行回执（else 空 stdout 会骗过消费者）。
     该分支固定 status=``indeterminate`` + ``io_error`` + 退出码 4，traceback 全文进 stderr。
     """
+
+    token = _RECEIPT_TOOL.set(tool_id) if tool_id else None
+    try:
+        return _run_app(app, argv, prog_name=prog_name)
+    finally:
+        if token is not None:
+            _RECEIPT_TOOL.reset(token)
+
+
+def _run_app(
+    app: typer.Typer,
+    argv: Sequence[str] | None,
+    *,
+    prog_name: str,
+) -> int:
+    """run_app 的实现体；``tool`` 身份由外层 ContextVar 提供（见 :func:`_receipt_tool`）。"""
 
     args = list(argv) if argv is not None else None
     command = " ".join(args if args is not None else sys.argv[1:])
@@ -315,6 +351,7 @@ def run_app(
                 status="indeterminate",
                 error=error_payload(ErrorCode.io_error, "Aborted", {"aborted": True}),
                 timing=Timing(started_at=iso_now(), duration_ms=0),
+                tool=_receipt_tool(),
             )
         )
         return 4
@@ -330,6 +367,7 @@ def run_app(
                     {"exception": type(exc).__name__},
                 ),
                 timing=Timing(started_at=iso_now(), duration_ms=0),
+                tool=_receipt_tool(),
             )
         )
         return 4

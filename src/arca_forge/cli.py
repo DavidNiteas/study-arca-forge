@@ -146,7 +146,8 @@ def build_app() -> typer.Typer:
 def run(argv: Optional[Sequence[str]] = None) -> int:
     """执行 CLI 并返回协议退出码（不直接退进程，便于测试）。"""
 
-    return run_app(app, argv, prog_name="af")
+    # forge 自身工具身份 = TOOL_ID；显式传 None 走回落语义（行为不变）
+    return run_app(app, argv, prog_name="af", tool_id=None)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> None:
