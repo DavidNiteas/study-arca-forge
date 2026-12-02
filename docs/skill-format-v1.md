@@ -183,3 +183,14 @@ skill 名本身仍按 P1.0a 规则**精确大小写**匹配（Windows 大小写�
   可 `af skill inject demo-indexed --target <dir>` 后 `af skill verify demo-indexed --target <dir>` 自验。
 - 最小 skill（无清单）：`src/arca_forge/resources/skills/hello-forge/`。
 - 回归用例见 `tests/test_skills.py`（索引节）与 `tests/test_cli.py`。
+
+## 7. 包外来源（`--from <package>`，P3.3 W2）
+
+规范适用于**任何包**的 `resources/skills/`，不只 forge 自己：`af skill list|inject|verify`
+都有 `--from <package>`（Python 包名），forge 用 `importlib.resources` 读该包的
+`resources/skills/<skill-name>/`。
+
+- 缺省（不给 `--from`）= 读 forge 自己的 `resources/skills/`（行为不变，向后兼容）。
+- 注入元数据 `.forge-skill.json` 新增 `package` 字段，记录这批字节的来源包。
+- 分层口径：forge 只做原语（读/写/校验），**不复制**业务包内容；业务 skill 仍住在
+  业务包里（如 `study_arca/src/study_arca/resources/skills/`）。

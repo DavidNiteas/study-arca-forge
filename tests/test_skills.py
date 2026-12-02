@@ -115,12 +115,73 @@ def test_inject_fresh(tmp_path):
     assert metadata["schema"] == SKILL_META_SCHEMA == "forge.skill-meta/1"
     assert metadata["tool"] == "study-arca-forge"
     assert metadata["skill_name"] == SKILL
+    assert metadata["package"] == "arca_forge"
     assert metadata["protocol_version"] == "1"
     assert metadata["content_sha256"] == compute_content_sha256(SKILL)
     assert metadata["content_sha256"] == result.result["content_sha256"]
     assert metadata["files"] == result.result["files"] >= 1
     assert metadata["injected_at"]
     assert result.result["overwritten"] is False
+
+
+# ---------------------------------------------------------------------------
+# --from <package>（P3.3 W2：forge 原语读业务包 resources/skills）
+# ---------------------------------------------------------------------------
+
+
+def _make_fake_package(root, package: str, skill: str, text: str):
+    pkg = root / package
+    (pkg / "resources" / "skills" / skill).mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    (pkg / "resources" / "skills" / skill / "SKILL.md").write_text(
+        text, encoding="utf-8", newline="\n"
+    )
+    return pkg
+
+
+def test_from_package_reads_other_package(tmp_path, monkeypatch):
+    source_root = tmp_path / "src"
+    _make_fake_package(source_root, "fakebusiness", "demo-skill", "# demo-skill\n")
+    monkeypatch.syspath_prepend(str(source_root))
+
+    result = inject("demo-skill", tmp_path / "target", package="fakebusiness")
+
+    assert result.status == "committed", result.to_dict()
+    assert result.result["package"] == "fakebusiness"
+    assert (tmp_path / "target" / "demo-skill" / "SKILL.md").is_file()
+    checked = verify("demo-skill", tmp_path / "target", package="fakebusiness")
+    assert checked.status == "ok", checked.to_dict()
+
+
+def test_from_package_default_stays_forge(tmp_path):
+    # 无 --from 时行为不变：仍读 forge 自己的 hello-forge
+    result = inject(SKILL, tmp_path)
+    assert result.status == "committed"
+    assert result.result["package"] == "arca_forge"
+
+
+def test_from_unknown_package_is_usage_error(tmp_path):
+    with pytest.raises(ForgeError) as caught:
+        inject(SKILL, tmp_path, package="no-such-package-xyz")
+    assert caught.value.code == "usage_error"
+
+
+def test_from_package_missing_skill_reports_package(tmp_path, monkeypatch):
+    source_root = tmp_path / "src"
+    _make_fake_package(source_root, "fakebusiness2", "only-skill", "# only\n")
+    monkeypatch.syspath_prepend(str(source_root))
+    with pytest.raises(ForgeError) as caught:
+        inject("not-there", tmp_path / "target", package="fakebusiness2")
+    assert caught.value.code == "file_not_found"
+    assert caught.value.details.get("package") == "fakebusiness2"
+
+
+def test_list_skills_from_package(tmp_path, monkeypatch):
+    source_root = tmp_path / "src"
+    _make_fake_package(source_root, "fakebusiness3", "one-skill", "# one\n")
+    monkeypatch.syspath_prepend(str(source_root))
+    items = list_skills("fakebusiness3")
+    assert [item["name"] for item in items] == ["one-skill"]
 
 
 def test_inject_existing_without_force_rejected(tmp_path):

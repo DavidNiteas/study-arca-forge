@@ -117,19 +117,42 @@ class SkillResult:
 # ---------------------------------------------------------------------------
 
 
-def resources_root() -> Traversable:
-    """包内 ``resources/`` 节点。"""
+def resources_root(package: str | None = None) -> Traversable:
+    """某个包的 ``resources/`` 节点（`package=None` = forge 自己）。
 
-    return files(PACKAGE).joinpath(RESOURCES_DIR)
+    P3.3 W2：`--from` 机制——skill 源不再硬编码在 forge 包内；业务包（如 `study_arca`）
+    的 `resources/skills/` 可以由 forge 的注入/校验原语直接读（分层不污染：forge 仍然
+    只是原语，不复制业务内容）。
+    """
+
+    name = _package_name(package)
+    try:
+        return files(name).joinpath(RESOURCES_DIR)
+    except (ModuleNotFoundError, TypeError) as exc:
+        raise ForgeError(
+            ErrorCode.usage_error,
+            f"包不可导入：{name!r}（--from 需要一个已安装/可导入的包名）",
+            {"package": name},
+        ) from exc
 
 
-def skills_root() -> Traversable:
-    """包内 ``resources/skills/`` 节点。"""
+def _package_name(package: str | None) -> str:
+    if package is None:
+        return PACKAGE
+    if not isinstance(package, str) or not package.strip():
+        raise ForgeError(
+            ErrorCode.usage_error, f"包名必须是非空字符串：{package!r}", {"package": package}
+        )
+    return package.strip()
 
-    return resources_root().joinpath(SKILLS_DIR)
+
+def skills_root(package: str | None = None) -> Traversable:
+    """某个包内 ``resources/skills/`` 节点（`package=None` = forge 自己，向后兼容）。"""
+
+    return resources_root(package).joinpath(SKILLS_DIR)
 
 
-def skill_source(skill_name: str) -> Traversable:
+def skill_source(skill_name: str, *, package: str | None = None) -> Traversable:
     """包内 skill 源目录节点；名字按**精确大小写**匹配。
 
     Windows 宿主 FS 大小写不敏感，若直接 ``joinpath(name).is_dir()`` 会让
@@ -138,7 +161,7 @@ def skill_source(skill_name: str) -> Traversable:
     """
 
     name = validate_skill_name(skill_name)
-    root = skills_root()
+    root = skills_root(package)
     try:
         children = (
             sorted(root.iterdir(), key=lambda item: item.name) if root.is_dir() else []
@@ -173,7 +196,11 @@ def skill_source(skill_name: str) -> Traversable:
     raise ForgeError(
         ErrorCode.file_not_found,
         f"包内不存在 skill：{name}",
-        {"skill_name": name, "searched": f"{RESOURCES_DIR}/{SKILLS_DIR}/{name}"},
+        {
+            "skill_name": name,
+            "package": _package_name(package),
+            "searched": f"{RESOURCES_DIR}/{SKILLS_DIR}/{name}",
+        },
     )
 
 
@@ -227,11 +254,14 @@ def _iter_entries(
 
 
 def collect_source_entries(
-    skill_name: str, *, status: str = "rejected"
+    skill_name: str, *, status: str = "rejected", package: str | None = None
 ) -> list[tuple[str, bytes]]:
-    """收集包内 skill 源文件（已排除 metadata 与 ``__pycache__``）。"""
+    """收集包内 skill 源文件（已排除 metadata 与 ``__pycache__``）。
 
-    return _iter_entries(skill_source(skill_name), status=status)
+    `package`（P3.3 W2）：从指定包的 ``resources/skills/<name>`` 读；缺省 = forge 自己。
+    """
+
+    return _iter_entries(skill_source(skill_name, package=package), status=status)
 
 
 def collect_target_entries(
@@ -267,10 +297,10 @@ def content_sha256_of(entries: Iterable[tuple[str, bytes]]) -> str:
     return digest.hexdigest()
 
 
-def compute_content_sha256(skill_name: str) -> str:
-    """包内 skill 源的 content_sha256。"""
+def compute_content_sha256(skill_name: str, *, package: str | None = None) -> str:
+    """包内 skill 源的 content_sha256（`package=None` = forge 自己）。"""
 
-    return content_sha256_of(collect_source_entries(skill_name))
+    return content_sha256_of(collect_source_entries(skill_name, package=package))
 
 
 # ---------------------------------------------------------------------------
@@ -278,10 +308,10 @@ def compute_content_sha256(skill_name: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def list_skills() -> list[dict[str, Any]]:
-    """列举包内全部 skill：name + 文件数 + content_sha256。"""
+def list_skills(package: str | None = None) -> list[dict[str, Any]]:
+    """列举包内全部 skill：name + 文件数 + content_sha256（`package=None` = forge 自己）。"""
 
-    root = skills_root()
+    root = skills_root(package)
     if not root.is_dir():
         return []
     items: list[dict[str, Any]] = []
@@ -379,8 +409,12 @@ def inject(
     skill_name: str,
     target_dir: str | Path,
     force: bool = False,
+    package: str | None = None,
 ) -> SkillResult:
     """把包内 skill 注入 ``<target_dir>/<skill-name>/``。
+
+    `package`（P3.3 W2）：从 `--from <package>` 指定的包读源（``resources/skills/<name>``）；
+    缺省 = forge 自己（向后兼容，行为不变）。
 
     目标已存在且未 ``force`` → ``rejected``/``target_not_empty``；
     ``force`` 覆盖（先删除旧目录，避免残留文件污染哈希）。
@@ -396,7 +430,7 @@ def inject(
     """
 
     name = validate_skill_name(skill_name)
-    entries = collect_source_entries(name)
+    entries = collect_source_entries(name, package=package)
     digest = content_sha256_of(entries)
 
     parent = Path(target_dir).expanduser()
@@ -479,6 +513,7 @@ def inject(
         "tool": TOOL_ID,
         "tool_version": __version__,
         "skill_name": name,
+        "package": _package_name(package),
         "protocol_version": PROTOCOL_VERSION,
         "content_sha256": digest,
         "injected_at": iso_now(),
@@ -490,6 +525,7 @@ def inject(
         status="committed",
         result={
             "skill_name": name,
+            "package": _package_name(package),
             "target": str(dest),
             "files": file_count,
             "content_sha256": digest,
@@ -783,8 +819,12 @@ def _index_message(report: SkillIndexReport) -> str:
     )
 
 
-def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
+def verify(
+    skill_name: str, target_dir: str | Path, package: str | None = None
+) -> SkillResult:
     """重算目标目录 content_sha256 并与 metadata 记录比对。
+
+    `package`（P3.3 W2）：以哪个包的 ``resources/skills/<name>`` 为参照（缺省 = forge 自己）。
 
     读路径状态：``ok`` / ``invalid``（含差异详情）/ ``unavailable``（读故障）。
     同时交叉校验 metadata 自洽性（``skill_name`` 一致、``files`` 与实际源文件数一致）。
@@ -888,7 +928,7 @@ def verify(skill_name: str, target_dir: str | Path) -> SkillResult:
     source_digest: str | None = None
     source_error: dict[str, Any] | None = None
     try:
-        source_entries = collect_source_entries(name, status="unavailable")
+        source_entries = collect_source_entries(name, status="unavailable", package=package)
         source_digest = content_sha256_of(source_entries)
     except ForgeError as exc:
         source_error = exc.to_dict()

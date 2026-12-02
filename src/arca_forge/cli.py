@@ -44,9 +44,9 @@ app.add_typer(mcp_app, name="mcp")
 #: CLI 命令面（capabilities 握手返回，单一事实源的机器可读投影）
 COMMAND_INDEX = [
     {"name": "capabilities", "summary": "协议握手：工具身份/版本/能力摘要与 skill 清单"},
-    {"name": "skill list", "summary": "列举包内 skill（name/files/content_sha256）"},
-    {"name": "skill inject", "summary": "把包内 skill 注入目标目录（默认拒绝覆盖，--force 覆盖）"},
-    {"name": "skill verify", "summary": "重算目标目录 content_sha256 并与注入元数据比对"},
+    {"name": "skill list", "summary": "列举包内 skill（--from 指定源包；缺省 forge 自己）"},
+    {"name": "skill inject", "summary": "把包内 skill 注入目标目录（--from 指定源包；默认拒绝覆盖，--force 覆盖）"},
+    {"name": "skill verify", "summary": "重算目标目录 content_sha256 并与注入元数据比对（--from 指定参照包）"},
     {"name": "mcp serve", "summary": "以 MCP stdio 传输启动桥服务器（长驻；stdout 归协议独占）"},
     {"name": "version", "summary": "工具与协议版本"},
 ]
@@ -91,11 +91,17 @@ def version() -> tuple[str, dict]:
 
 @skill_app.command("list")
 @receipt_command("skill list")
-def skill_list() -> tuple[str, dict]:
-    """列举包内 skill 清单。"""
+def skill_list(
+    from_package: Optional[str] = typer.Option(
+        None,
+        "--from",
+        help="源包名（读该包 resources/skills/；缺省 = forge 自己）",
+    ),
+) -> tuple[str, dict]:
+    """列举包内 skill 清单（`--from <package>` 读别的包）。"""
 
-    items = list_skills()
-    return "ok", {"count": len(items), "skills": items}
+    items = list_skills(from_package)
+    return "ok", {"count": len(items), "package": from_package or "arca_forge", "skills": items}
 
 
 @skill_app.command("inject")
@@ -104,11 +110,20 @@ def skill_inject(
     name: str = typer.Argument(..., help="skill 名（包内 resources/skills/<name>）"),
     target: Path = typer.Option(..., "--target", "-t", help="注入目标根目录"),
     force: bool = typer.Option(False, "--force", help="目标已存在时覆盖（默认拒绝）"),
+    from_package: Optional[str] = typer.Option(
+        None,
+        "--from",
+        help="源包名（读该包 resources/skills/；缺省 = forge 自己，向后兼容）",
+    ),
 ):
-    """把包内 skill 注入 ``<target>/<name>/`` 并写注入元数据。"""
+    """把包内 skill 注入 ``<target>/<name>/`` 并写注入元数据。
+
+    `--from study_arca` 从业务包读源（P3.3 W2：业务 skill 经 forge 原语交付，
+    forge 不复制业务内容）。
+    """
 
     # 返回 SkillResult（status/result/error），封装层直接组装回执
-    return inject(name, target, force=force)
+    return inject(name, target, force=force, package=from_package)
 
 
 @skill_app.command("verify")
@@ -116,10 +131,15 @@ def skill_inject(
 def skill_verify(
     name: str = typer.Argument(..., help="skill 名"),
     target: Path = typer.Option(..., "--target", "-t", help="注入目标根目录"),
+    from_package: Optional[str] = typer.Option(
+        None,
+        "--from",
+        help="参照的源包名（读该包 resources/skills/；缺省 = forge 自己）",
+    ),
 ):
     """重算目标目录 content_sha256 并与注入元数据比对。"""
 
-    return verify(name, target)
+    return verify(name, target, package=from_package)
 
 
 @mcp_app.command("serve")
