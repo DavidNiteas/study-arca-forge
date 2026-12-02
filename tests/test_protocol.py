@@ -239,14 +239,14 @@ def test_exit_codes_table():
 def test_capabilities_shape():
     caps = build_capabilities(
         "study-arca-forge",
-        "0.1.0",
+        __version__,
         "1",
         {"skills": {"count": 0, "names": []}},
     )
 
     assert caps["schema"] == CAPABILITIES_SCHEMA == "forge.capabilities/1"
     assert caps["tool"] == "study-arca-forge"
-    assert caps["version"] == "0.1.0"
+    assert caps["version"] == __version__
     assert caps["protocol_version"] == "1"
     assert caps["receipt_schema"] == RECEIPT_SCHEMA
     assert caps["statuses"] == {
