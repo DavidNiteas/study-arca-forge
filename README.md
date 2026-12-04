@@ -7,5 +7,12 @@ Study Arca 家族 agent 集成运行时（形态层）。
 - MCP 桥（自 typer 命令面派生，stdio 先行；`af mcp serve`）
 - skill 内容格式规范 v1：`docs/skill-format-v1.md`（入口 + topic 树 + 可选索引清单）
 
-设计权威：`study-arca-dev/_dev/ark-refoundation/01-目标与设计.md` §2.1/§2.6。
-本库不认识调研/复盘/报告等业务语义——那是 `study-arca` 的事。
+安装与使用：
+
+```powershell
+pip install study-arca-forge
+af --help
+```
+
+本库不认识调研/复盘/报告等业务语义——那是 `study-arca` 的事（`pip install study-arca`
+一并获得三件套）。设计契约与实现细节见 `docs/`；开发仓中的工单与设计路线不随本包发布。

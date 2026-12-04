@@ -7,3 +7,7 @@ venv/
 dist/
 build/
 *.log
+
+# 历史误提交的 pytest 临时目录（1.0.1 清理批：worker 自测时 TEMP 指向仓库根产生，
+# 目录名 = <仓库目录名>.tmpptbt。已在 git 索引里的条目需 git rm 才消失。）
+workingstudy-arca-dev.tmpptbt/
