@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "study-arca-forge"
-version = "1.0.1"
+version = "1.0.2"
 description = "Study Arca family agent-integration runtime: CLI receipt protocol, skill pack/inject/verify, MCP bridge"
 readme = "README.md"
 license = { text = "MIT" }

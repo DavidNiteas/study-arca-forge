@@ -47,7 +47,7 @@ RECEIPT_KEYS = [
 
 
 def test_package_identity():
-    assert __version__ == "1.0.1"
+    assert __version__ == "1.0.2"
     assert PROTOCOL_VERSION == "1"
     assert TOOL_ID == "study-arca-forge"
 
@@ -118,7 +118,6 @@ def test_forge_error_payload():
 
 # ---------------------------------------------------------------------------
 # 状态词表
-# ---------------------------------------------------------------------------
 
 
 def test_write_statuses_vocabulary():
@@ -146,7 +145,6 @@ def test_status_predicates():
 
 # ---------------------------------------------------------------------------
 # 错误码枚举
-# ---------------------------------------------------------------------------
 
 
 def test_error_code_groups_complete():
@@ -170,7 +168,7 @@ def test_error_code_enum_is_str():
     assert isinstance(ErrorCode.usage_error, str)
     assert ErrorCode.usage_error == "usage_error"
     assert ErrorCode("target_not_empty") is ErrorCode.target_not_empty
-    # io_error 登记在调用组，但退出码映射归 4（见 exit_code_for）
+    # io_error 登记在调用组，但退出码映射为 4（见 exit_code_for）
     assert ErrorCode.io_error in ERROR_CODE_GROUPS["call"]
     assert "io_error" not in CALL_ERROR_CODES
     assert ErrorCode.object_corrupt in INTERNAL_ERROR_CODES
