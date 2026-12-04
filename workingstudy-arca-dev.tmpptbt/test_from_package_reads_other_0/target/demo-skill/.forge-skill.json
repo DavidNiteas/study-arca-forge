@@ -1,0 +1,11 @@
+{
+  "schema": "forge.skill-meta/1",
+  "tool": "study-arca-forge",
+  "tool_version": "0.1.1",
+  "skill_name": "demo-skill",
+  "package": "fakebusiness",
+  "protocol_version": "1",
+  "content_sha256": "43bbb8c4b9d011a4ddc0b426a5612bcc9ca197f9c939c3e9fab020c736ec3e16",
+  "injected_at": "2026-12-03T01:41:52+08:00",
+  "files": 1
+}

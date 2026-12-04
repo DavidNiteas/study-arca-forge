@@ -1,0 +1,11 @@
+{
+  "schema": "forge.skill-meta/1",
+  "tool": "study-arca-forge",
+  "tool_version": "0.1.1",
+  "skill_name": "demo-indexed",
+  "package": "arca_forge",
+  "protocol_version": "1",
+  "content_sha256": "611c79e832be6639b5a886d375cb515e1e18ea7492aabe1c4803ca1d11039cb8",
+  "injected_at": "2026-12-03T01:41:52+08:00",
+  "files": 4
+}

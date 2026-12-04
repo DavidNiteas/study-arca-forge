@@ -47,7 +47,7 @@ RECEIPT_KEYS = [
 
 
 def test_package_identity():
-    assert __version__ == "0.1.1"
+    assert __version__ == "1.0.0"
     assert PROTOCOL_VERSION == "1"
     assert TOOL_ID == "study-arca-forge"
 

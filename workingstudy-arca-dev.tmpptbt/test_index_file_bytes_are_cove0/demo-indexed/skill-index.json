@@ -1,0 +1,17 @@
+{
+  "schema": "forge.skill-index/1",
+  "skill_name": "demo-indexed",
+  "generated": false ,
+  "topics": [
+    {
+      "id": "overview",
+      "title": "目录结构与索引清单",
+      "path": "topics/overview.md"
+    },
+    {
+      "id": "checklist",
+      "title": "校验对照清单",
+      "path": "topics/checklist.md"
+    }
+  ]
+}
