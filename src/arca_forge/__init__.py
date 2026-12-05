@@ -4,7 +4,7 @@
 typer 封装（退出码映射）、MCP 桥（后续批次）。不承载任何业务语义。
 """
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"
 
 #: 家族 CLI 回执协议主版本（forge.cli-receipt/1）
 PROTOCOL_VERSION = "1"
