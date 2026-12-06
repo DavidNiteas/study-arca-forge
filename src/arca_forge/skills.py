@@ -120,7 +120,7 @@ class SkillResult:
 def resources_root(package: str | None = None) -> Traversable:
     """某个包的 ``resources/`` 节点（`package=None` = forge 自己）。
 
-    P3.3 W2：`--from` 机制——skill 源不再硬编码在 forge 包内；业务包（如 `study_arca`）
+    `--from` 机制——skill 源不再硬编码在 forge 包内；业务包（如 `study_arca`）
     的 `resources/skills/` 可以由 forge 的注入/校验原语直接读（分层不污染：forge 仍然
     只是原语，不复制业务内容）。
     """
@@ -258,7 +258,7 @@ def collect_source_entries(
 ) -> list[tuple[str, bytes]]:
     """收集包内 skill 源文件（已排除 metadata 与 ``__pycache__``）。
 
-    `package`（P3.3 W2）：从指定包的 ``resources/skills/<name>`` 读；缺省 = forge 自己。
+    `package`：从指定包的 ``resources/skills/<name>`` 读；缺省 = forge 自己。
     """
 
     return _iter_entries(skill_source(skill_name, package=package), status=status)
@@ -413,7 +413,7 @@ def inject(
 ) -> SkillResult:
     """把包内 skill 注入 ``<target_dir>/<skill-name>/``。
 
-    `package`（P3.3 W2）：从 `--from <package>` 指定的包读源（``resources/skills/<name>``）；
+    `package`：从 `--from <package>` 指定的包读源（``resources/skills/<name>``）；
     缺省 = forge 自己（向后兼容，行为不变）。
 
     目标已存在且未 ``force`` → ``rejected``/``target_not_empty``；
@@ -688,7 +688,7 @@ def validate_skill_index(
     """校验 skill 目录内的 ``skill-index.json`` 结构（格式规范 v1）。
 
     输入是 skill 目录的文件条目（``(posix_relpath, bytes)``），因此同一份实现既能校验
-    包内源、也能校验注入目标。**没有索引清单即合法**（向后兼容，P1.0a 的 hello-forge）。
+    包内源、也能校验注入目标。**没有索引清单即合法**（向后兼容；hello-forge 即此类）。
 
     校验项（不符项进 ``problems``，由 ``verify`` 汇总为 ``diff.skill_index_mismatch``）：
 
@@ -824,7 +824,7 @@ def verify(
 ) -> SkillResult:
     """重算目标目录 content_sha256 并与 metadata 记录比对。
 
-    `package`（P3.3 W2）：以哪个包的 ``resources/skills/<name>`` 为参照（缺省 = forge 自己）。
+    `package`：以哪个包的 ``resources/skills/<name>`` 为参照（缺省 = forge 自己）。
 
     读路径状态：``ok`` / ``invalid``（含差异详情）/ ``unavailable``（读故障）。
     同时交叉校验 metadata 自洽性（``skill_name`` 一致、``files`` 与实际源文件数一致）。

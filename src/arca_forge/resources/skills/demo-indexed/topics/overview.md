@@ -28,7 +28,7 @@
 1. `path` 一律是 **POSIX 相对路径**（`/` 分隔），相对 skill 根目录，且必须指向真实存在的文件。
 2. `id` 全树唯一，供代理稳定引用（比 path 更短的句柄）。
 3. 文件名一律 **NFC 归一化**（Windows NTFS 不做归一化、macOS APFS 会归一化；
-   NFC/NFD 并存会跨平台撞名——见 `_dev/ark-refoundation/research/tech-deep-dive.md` §3.2.6）。
+   NFC/NFD 并存会跨平台撞名）。
 
 ## 与哈希的关系
 

@@ -1,12 +1,11 @@
 # skill 内容格式规范 v1
 
-> 状态：**v1 定稿**（P1.0b，2026-11-29）。适用对象：`study-arca-forge` 包内
+> 状态：**v1 定稿**。适用对象：`study-arca-forge` 包内
 > `src/arca_forge/resources/skills/<skill-name>/` 的每一个 skill，以及被注入到目标目录的同名副本。
-> 设计权威：`_dev/ark-refoundation/01-目标与设计.md` §2.1 功能 1/3（联合打包 + 渐进式 skill 提示）
-> 与 §2.6 L3（回执协议）。实现落点：`arca_forge/skills.py`（`content_sha256` / `inject` / `verify`）。
+> 实现落点：`arca_forge/skills.py`（`content_sha256` / `inject` / `verify`）。
 
 本规范只管**内容形态**：一个 skill 目录里放什么、怎么命名、怎么被校验。
-它不定义命令语义（那是 CLI 面的事），也不定义注入布局（多目标布局属 P1.8）。
+它不定义命令语义（那是 CLI 面的事），也不定义注入布局。
 
 ## 1. 目录结构
 
@@ -95,7 +94,7 @@ topic 节点：
 **skill 目录内所有文件名一律 NFC 归一化**：`skill-index.json` 里出现的每个 `path`
 在下发前必须做 `unicodedata.normalize("NFC", path)`，且规范化后不得改变字面量。
 
-理由（实测依据，见 `_dev/ark-refoundation/research/tech-deep-dive.md` §3.2.6）：
+理由（跨平台实测）：
 
 - Windows NTFS **不做** Unicode 归一化：`café.txt` 的 NFC 版与 NFD 版在 `iterdir()` 里是**两个不同文件**；
 - macOS APFS **会**归一化（NFC/NFD 视为同一名字）。
@@ -113,7 +112,7 @@ topic 节点：
 
 ## 3. 哈希覆盖：索引树天然进 `content_sha256`
 
-`content_sha256` 的既有定义（`arca_forge/skills.py` 模块文档，P1.0a 定稿，本规范**不改动**）：
+`content_sha256` 的既有定义（`arca_forge/skills.py` 模块文档，本规范**不改动**）：
 
 1. 收集 skill 目录下**全部文件**（跳过 `__pycache__` 与顶层注入元数据 `.forge-skill.json`）；
 2. 按 **POSIX 风格相对路径**排序（区分大小写、`/` 分隔）；
@@ -127,7 +126,7 @@ topic 节点：
 > topic 文件增删。任何一项漂移都会让 `content_sha256` 变化，从而被 `af skill verify` 判为 `invalid`。
 
 因此 v1 **不引入**「索引树哈希」「topic 指纹」之类的派生字段——那会在同一个事实
-（skill 目录内容）上长出第二个真相，正是 01 §2.1「单一事实源、禁止第二份定义」要防的病。
+（skill 目录内容）上长出第二个真相，正是「单一事实源、禁止第二份定义」要防的病。
 
 推论（写给后续批次的实现者）：渐进索引的**生成器**（`skill index` / `skill get` 或
 `generated: true` 的自动产出，属第三刀实现跟随）只能写 `skill-index.json` 一个文件；
@@ -135,7 +134,7 @@ topic 节点：
 
 ## 4. 向后兼容：无 `skill-index.json` 合法
 
-- **没有 `skill-index.json` 的 skill 是合法的 v1 skill**（P1.0a 的 `hello-forge` 即此类）：
+- **没有 `skill-index.json` 的 skill 是合法的 v1 skill**（ `hello-forge` 即此类）：
   入口 `SKILL.md` 自带指路表，代理照样能用；`verify` 直接跳过索引校验，状态 `ok`。
 - 有清单但结构不符 → `status=invalid`，问题逐条进 `result.diff.skill_index_mismatch`（见 §5）。
 - 将来若引入 v2 清单，靠 `schema` 版本号分派（`forge.skill-index/1` 之外的值当下即
@@ -172,7 +171,7 @@ topic 节点：
 - 索引问题与会话哈希差异同时存在时，**索引问题优先决定 `error.code` 与消息**
   （它更具可操作性）；哈希两侧数值仍完整保留在 `result.recorded_sha256` / `actual_sha256` 里。
 
-skill 名本身仍按 P1.0a 规则**精确大小写**匹配（Windows 大小写不敏感 FS 下不许静默命中变体）；
+skill 名仍按**精确大小写**规则匹配（Windows 大小写不敏感 FS 下不许静默命中变体）；
 该规则同样适用于清单内的 `skill_name`。
 
 `SKILL.md` 存在性校验**当前不强制**（见 §1.1 的差声明）；本表是 `verify` 对 `skill-index.json` 执行的全部结构校验项——`verify` 另对**注入元数据**做结构/自洽校验（schema、`skill_name`、`files` 计数，见 §5 之外），不在本表。
@@ -184,7 +183,7 @@ skill 名本身仍按 P1.0a 规则**精确大小写**匹配（Windows 大小写�
 - 最小 skill（无清单）：`src/arca_forge/resources/skills/hello-forge/`。
 - 回归用例见 `tests/test_skills.py`（索引节）与 `tests/test_cli.py`。
 
-## 7. 包外来源（`--from <package>`，P3.3 W2）
+## 7. 包外来源（`--from <package>`）
 
 规范适用于**任何包**的 `resources/skills/`，不只 forge 自己：`af skill list|inject|verify`
 都有 `--from <package>`（Python 包名），forge 用 `importlib.resources` 读该包的

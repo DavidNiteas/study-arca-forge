@@ -118,7 +118,7 @@ def skill_inject(
 ):
     """把包内 skill 注入 ``<target>/<name>/`` 并写注入元数据。
 
-    `--from study_arca` 从业务包读源（P3.3 W2：业务 skill 经 forge 原语交付，
+    `--from study_arca` 从业务包读源（业务 skill 经 forge 原语交付，
     forge 不复制业务内容）。
     """
 
